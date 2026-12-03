@@ -1,0 +1,50 @@
+# Three weather.gov endpoints as a toolset named `weather`.
+[http-toolset.weather]
+base-url = "https://api.weather.gov"
+# Projections of weather.gov's GeoJSON with only the fields the tools return.
+types = '''
+    record point { properties: point-properties }
+    record point-properties {
+        grid-id: string,
+        grid-x: u32,
+        grid-y: u32,
+        relative-location: relative-location,
+    }
+    record relative-location { properties: place }
+    record place { city: string, state: string }
+
+    record forecast { properties: forecast-properties }
+    record forecast-properties { periods: list<period> }
+    record period {
+        name: string,
+        temperature: s32,
+        temperature-unit: string,
+        short-forecast: string,
+    }
+
+    record alerts { features: list<alert-feature> }
+    record alert-feature { properties: alert }
+    record alert { event: string, headline: option<string>, area-desc: string }
+'''
+
+[http-toolset.weather.names]
+fields = "camelCase"
+
+[http-toolset.weather.headers]
+User-Agent = "(composable-tools http-toolset example)"
+Accept = "application/geo+json"
+
+[http-toolset.weather.endpoints.get-point]
+template = "GET /points/{latitude:f64},{longitude:f64}"
+result = "point"
+description = "The weather.gov grid point at a latitude and longitude in the United States: its forecast office (grid-id), grid-x and grid-y, which get-forecast takes, and the nearest city and state."
+
+[http-toolset.weather.endpoints.get-forecast]
+template = "GET /gridpoints/{office}/{grid-x:u32},{grid-y:u32}/forecast"
+result = "forecast"
+description = "The forecast at a grid point in day and night periods, given the office (grid-id), grid-x and grid-y that get-point returns."
+
+[http-toolset.weather.endpoints.get-alerts]
+template = "GET /alerts/active/area/{area}"
+result = "alerts"
+description = "The weather alerts active in an area, given a state's two-letter code, such as KS."

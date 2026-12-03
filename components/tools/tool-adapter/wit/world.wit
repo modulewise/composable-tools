@@ -5,7 +5,7 @@ package composable-mcp:tool-adapter@0.1.0;
 /// title, annotations, and optional overrides for name/description.
 world tool-adapter {
     import wasi:config/store@0.2.0-rc.1;
-    import composable:runtime/function@0.1.0;
+    import composable:runtime/function@0.2.0;
 
     export composable:tools/tool@0.2.0;
 }

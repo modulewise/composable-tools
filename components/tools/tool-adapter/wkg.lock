@@ -3,6 +3,15 @@
 version = 1
 
 [[packages]]
+name = "composable:runtime"
+registry = "modulewise"
+
+[[packages.versions]]
+requirement = "=0.2.0"
+version = "0.2.0"
+digest = "sha256:aaadb5a87345fdfc8c2e11fd52ed4480718ca0d01ce428fb78e51f80fc8db8c6"
+
+[[packages]]
 name = "wasi:config"
 registry = "wasi.dev"
 

@@ -11,7 +11,7 @@ port = 3002
 component-selector = "labels.mcp=true"
 
 [component.greeter-tool]
-uri = "oci://ghcr.io/modulewise/component/tool-adapter:0.1.0"
+uri = "oci://ghcr.io/modulewise/component/tool-adapter:0.2.0"
 imports = ["greeter-function"]
 labels.mcp = "true"
 config.description = "Greets someone by name"
@@ -28,5 +28,5 @@ uri = "oci://ghcr.io/modulewise/demo/hello:0.2.0"
 uri = "oci://ghcr.io/modulewise/component/json-mapper:0.4.0"
 
 [component.greeter-function-factory]
-uri = "oci://ghcr.io/modulewise/component/function-factory:0.5.1"
+uri = "oci://ghcr.io/modulewise/component/function-factory:0.6.0"
 config.wit = "${wit(target)}"

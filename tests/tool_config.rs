@@ -84,3 +84,53 @@ fn a_tool_rejects_a_property_it_does_not_claim() {
     .to_string();
     assert!(error.contains("unknown property 'units'"), "{error}");
 }
+
+#[test]
+fn an_http_toolset_defines_a_generated_component_its_tools_and_a_toolset() -> Result<()> {
+    let graph = graph(
+        "http-toolset",
+        r#"
+        [http-toolset.weather]
+        base-url = "https://api.weather.gov"
+        types = "record point { properties: point-properties } record point-properties { grid-id: string }"
+        names.fields = "camelCase"
+
+        [http-toolset.weather.endpoints.get-point]
+        template = "GET /points/{latitude:f64},{longitude:f64}"
+        result = "point"
+        description = "The grid point at a latitude and longitude"
+
+        [http-toolset.weather.endpoints.get-alerts]
+        template = "GET /alerts/active/area/{area}"
+        "#,
+    )?;
+
+    let mut names: Vec<&str> = graph
+        .nodes()
+        .filter_map(|node| match &node.weight {
+            Node::Component(definition) => Some(definition.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "_api-http-client",
+            "_api-json-mapper",
+            "_api-templated-http-client",
+            "_get-alerts-function",
+            "_get-alerts-function-factory",
+            "_get-point-function",
+            "_get-point-function-factory",
+            "_json-mapper",
+            "_weather-api",
+            "_weather-api-factory",
+            "_weather-factory",
+            "get-alerts",
+            "get-point",
+            "weather",
+        ]
+    );
+    Ok(())
+}

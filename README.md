@@ -345,6 +345,7 @@ See [examples/otel](examples/otel) for a complete example with Jaeger.
 
 ## Examples
 
+- [http-toolset](examples/http-toolset): weather.gov endpoints as a toolset over components the url-api-factory generates
 - [calculator](examples/calculator): a calculator component's functions exposed as MCP tools
 - [curl](examples/curl): scripts to initialize a session, list tools, and call a tool
 - [hosted-tool](examples/hosted-tool): a tool component hosted over MCP
