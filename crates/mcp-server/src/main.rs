@@ -3,7 +3,7 @@ use clap::Parser;
 use std::path::PathBuf;
 
 use composable_mcp_server::McpService;
-use composable_otel::OtelService;
+use composable_opentelemetry::OtelService;
 use composable_runtime::Runtime;
 use composable_tools::ToolService;
 

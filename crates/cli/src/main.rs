@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 
-use composable_otel::OtelService;
+use composable_opentelemetry::OtelService;
 use composable_runtime::{ComponentError, Runtime, Val};
 use composable_tools::{HostToolset, ToolService, meta_entries};
 

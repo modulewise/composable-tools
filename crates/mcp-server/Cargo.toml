@@ -11,10 +11,10 @@ path = "src/main.rs"
 anyhow.workspace = true
 axum = "0.8"
 clap = { version = "4.6", features = ["derive"] }
-composable-otel = { git = "https://github.com/modulewise/composable-runtime", branch = "main" }
+composable-opentelemetry = { git = "https://github.com/modulewise/composable-runtime", branch = "main" }
 composable-runtime = { workspace = true, features = ["messaging"] }
 composable-tools = { path = "../.." }
-jsonschema = { version = "0.63", default-features = false }
+jsonschema = { version = "0.64", default-features = false }
 opentelemetry = "0.33"
 opentelemetry-otlp = { version = "0.33", features = ["grpc-tonic", "http-proto", "reqwest-client"] }
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
