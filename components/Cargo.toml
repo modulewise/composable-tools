@@ -11,4 +11,4 @@ resolver = "3"
 
 [workspace.dependencies]
 url = "2.5"
-wit-bindgen = "0.63"
+wit-bindgen = "0.64"
