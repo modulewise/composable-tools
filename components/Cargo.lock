@@ -461,7 +461,7 @@ dependencies = [
 [[package]]
 name = "function-invoker"
 version = "0.1.0"
-source = "git+https://github.com/modulewise/composable-runtime?branch=main#2b751ca3cc24dcaa5f33def662fd33d8098a0410"
+source = "git+https://github.com/modulewise/composable-runtime?tag=v0.5.0#420b91d32c703b735ced20fe0adae4e3db52274d"
 dependencies = [
  "serde_json",
 ]
@@ -1076,9 +1076,9 @@ checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.4"
+version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustix"

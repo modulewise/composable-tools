@@ -11,6 +11,6 @@ repository = "https://github.com/modulewise/composable-tools"
 crate-type = ["cdylib"]
 
 [dependencies]
-function-invoker = { git = "https://github.com/modulewise/composable-runtime", branch = "main" }
+function-invoker = { git = "https://github.com/modulewise/composable-runtime", tag = "v0.5.0" }
 serde_json = { version = "1", default-features = false, features = ["alloc", "preserve_order"] }
 wit-bindgen.workspace = true
