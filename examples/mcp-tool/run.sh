@@ -24,7 +24,7 @@ fi
 
 # The mcp-tool is configured to call multiply on a server at localhost:3001/mcp.
 if ! curl -s -o /dev/null http://localhost:3001/mcp; then
-  echo "Error: no MCP server at localhost:3001 (start ../calculator/run.sh)" >&2
+  echo "Error: no MCP server at localhost:3001 (start ../mcp-server/calculator/run.sh)" >&2
   exit 1
 fi
 

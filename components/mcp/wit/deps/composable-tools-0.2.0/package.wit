@@ -124,12 +124,17 @@ interface types {
     meta: list<meta-entry>,
   }
 
-  /// A failure to complete a call, as distinct from a tool that ran and
-  /// reported failure through `is-error`.
+  /// A failure that blocks the call itself, as distinct from a tool execution
+  /// error reported through `call-tool-result` with `is-error: true`.
   ///
-  /// Codes follow JSON-RPC and the MCP spec, which reserves `-32000` to
-  /// `-32019` for implementations. A tool invoked in the same runtime has
-  /// no protocol errors to report, so should use `-32000` for any failure.
+  /// API failures, input validation, and business logic failures should be
+  /// returned as `call-tool-result` with `is-error: true` so a calling model
+  /// can act on them. When in doubt, prefer `is-error: true`.
+  ///
+  /// Codes follow JSON-RPC and the MCP spec (e.g. `-32602` for invalid
+  /// params such as an unknown tool, `-32603` for internal or transport
+  /// failures). New implementations should not use the legacy `-32000` to
+  /// `-32019` range.
   record tool-error {
     code: s32,
     message: string,

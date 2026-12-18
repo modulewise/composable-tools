@@ -1,0 +1,15 @@
+[package]
+name = "tool-otel-interceptor"
+version = "0.1.0"
+edition = "2024"
+description = "Tool interceptor component that emits OpenTelemetry execute_tool spans for composable:tools/tool calls"
+homepage = "https://github.com/modulewise/composable-tools/tree/main/components/tools"
+license = "Apache-2.0"
+repository = "https://github.com/modulewise/composable-tools"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+wit-bindgen.workspace = true

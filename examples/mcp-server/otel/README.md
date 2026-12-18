@@ -6,6 +6,7 @@ Spans are emitted for `tools/list` and `tools/call` requests. The `initialize` r
 
 ## Prerequisites
 
+- `mcp-server` (from the repository root: `cargo install --path crates/mcp-server`)
 - Docker (for Jaeger)
 - `wasm-tools` (`cargo install wasm-tools`) to compile WAT to WASM
 
@@ -26,7 +27,7 @@ wasm-tools parse add-two.wat -o add-two.wasm
 3. Start the MCP server:
 
 ```sh
-cargo run -p composable-mcp-server -- config.toml
+mcp-server config.toml
 ```
 
 4. Initialize a session, list tools, and call a tool using the curl scripts:
