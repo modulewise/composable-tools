@@ -12,7 +12,7 @@ fi
 
 # The remote side: an MCP server with the calculator tools, on port 3001.
 echo "==> Starting the calculator MCP server..."
-../calculator/run.sh >/dev/null &
+../mcp-server/calculator/run.sh >/dev/null &
 SERVER=$!
 trap 'kill $SERVER 2>/dev/null' EXIT
 for _ in $(seq 50); do

@@ -4,6 +4,10 @@ A `[tool]` component hosted over MCP. The server discovers components exporting
 `composable:tools/tool` (and `composable:tools/toolset`), calls their metadata
 functions at startup, and serves them over Streamable HTTP.
 
+## Prerequisites
+
+- `mcp-server` (from the repository root: `cargo install --path crates/mcp-server`)
+
 ## Run
 
 Start the MCP servers and call their tools:

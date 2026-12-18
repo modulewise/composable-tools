@@ -122,6 +122,57 @@ fn annotations() -> Option<ToolAnnotations> {
     (!empty).then_some(annotations)
 }
 
+const INTERNAL_ERROR: i32 = -32603;
+
+/// Names listed in the top-level `"required"` array of a JSON Schema object.
+fn required_fields(schema: &str) -> Vec<String> {
+    let Ok(serde_json::Value::Object(base)) = serde_json::from_str(schema) else {
+        return Vec::new();
+    };
+    let Some(serde_json::Value::Array(required)) = base.get("required") else {
+        return Vec::new();
+    };
+    required
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+enum MissingRequired {
+    /// A caller-supplied argument listed in the tool's input schema.
+    Argument(String),
+    /// A metadata-bound parameter hidden from the tool's input schema.
+    Metadata { param: String, header: String },
+}
+
+/// Ensure every required parameter in `required` is present in the merged JSON
+/// `input` object before invoking the generated function, which would otherwise
+/// trap when a required value is absent.
+fn check_required(
+    input: &str,
+    required: &[String],
+    mapping: &HeaderMapping,
+) -> Result<(), MissingRequired> {
+    if required.is_empty() {
+        return Ok(());
+    }
+    let Ok(serde_json::Value::Object(params)) = serde_json::from_str(input) else {
+        return Ok(());
+    };
+    for field in required {
+        if !params.contains_key(field) {
+            if let Some(header) = mapping.request_headers.get(field) {
+                return Err(MissingRequired::Metadata {
+                    param: field.clone(),
+                    header: header.clone(),
+                });
+            }
+            return Err(MissingRequired::Argument(field.clone()));
+        }
+    }
+    Ok(())
+}
+
 impl Guest for ToolAdapter {
     async fn metadata() -> Result<ToolMetadata, String> {
         let function = composable::runtime::function::metadata().await?;
@@ -144,22 +195,54 @@ impl Guest for ToolAdapter {
         arguments: String,
         meta: Vec<(String, String)>,
     ) -> Result<CallToolResult, ToolError> {
-        // Only structured when output schema may be reported.
-        let structured = composable::runtime::function::metadata()
-            .await
-            .ok()
-            .and_then(|function| reportable_output_schema(function.output_schema))
-            .is_some();
+        let function = composable::runtime::function::metadata().await.ok();
+        let mapping = header_mapping();
 
+        // Only structured when output schema may be reported.
+        let structured = function
+            .as_ref()
+            .and_then(|f| reportable_output_schema(f.output_schema.clone()))
+            .is_some();
+        let required = function
+            .as_ref()
+            .map(|f| required_fields(&f.input_schema))
+            .unwrap_or_default();
+
+        let mut missing_meta: Option<String> = None;
         let invoked = function_invoker::invoke(
             Request {
                 body: Some(arguments),
                 headers: meta,
             },
-            &header_mapping(),
-            composable::runtime::function::call,
+            &mapping,
+            |input| {
+                let missing = check_required(&input, &required, &mapping).err();
+                let missing_meta = &mut missing_meta;
+                async move {
+                    match missing {
+                        Some(MissingRequired::Argument(field)) => {
+                            Err(format!("missing required argument '{field}'"))
+                        }
+                        Some(MissingRequired::Metadata { param, header }) => {
+                            *missing_meta = Some(format!(
+                                "missing required metadata '{header}' for parameter '{param}'"
+                            ));
+                            Err(String::new())
+                        }
+                        None => composable::runtime::function::call(input).await,
+                    }
+                }
+            },
         )
         .await;
+
+        if let Some(message) = missing_meta {
+            return Err(ToolError {
+                code: INTERNAL_ERROR,
+                message,
+                data: None,
+            });
+        }
 
         match invoked {
             Ok(response) => Ok(CallToolResult {
@@ -169,16 +252,17 @@ impl Guest for ToolAdapter {
                 structured_content: structured.then_some(response.body),
                 meta: response.headers,
             }),
-            // Function call failures are reported in-band.
-            Err(error @ (Error::FailedCall(_) | Error::InvalidResponse(_))) => Ok(CallToolResult {
+            // Input validation and function call failures are reported in-band
+            // so a calling model can act on them.
+            Err(error @ (Error::InvalidRequest(_) | Error::FailedCall(_))) => Ok(CallToolResult {
                 content: vec![text(error.to_string())],
                 is_error: true,
                 structured_content: None,
                 meta: Vec::new(),
             }),
-            // Other errors are reported on this call's `Result`.
-            Err(error) => Err(ToolError {
-                code: -32000,
+            // A malformed function response is an internal error blocking the call.
+            Err(error @ Error::InvalidResponse(_)) => Err(ToolError {
+                code: INTERNAL_ERROR,
                 message: error.to_string(),
                 data: None,
             }),

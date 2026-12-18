@@ -12,7 +12,7 @@ fi
 
 # The mcp-toolset exposes an MCP server (localhost:3001/mcp) as one toolset.
 if ! curl -s -o /dev/null http://localhost:3001/mcp; then
-  echo "Error: no MCP server at localhost:3001 (start ../calculator/run.sh)" >&2
+  echo "Error: no MCP server at localhost:3001 (start ../mcp-server/calculator/run.sh)" >&2
   exit 1
 fi
 

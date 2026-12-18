@@ -6,7 +6,7 @@ A toolset that includes a local tool and a nested remote toolset.
 
 - `tools` (from the repository root: `cargo install --path crates/cli`)
 - `jq`
-- `mcp-server` and `wasm-tools`, for the [calculator](../calculator) server that `run.sh` starts
+- `mcp-server` and `wasm-tools`, for the [calculator](../mcp-server/calculator) server that `run.sh` starts
 
 ## The Toolset
 
@@ -22,7 +22,7 @@ A `[toolset]` generates a component that imports each listed tool and toolset. I
 - `greeter` is a local tool for a function of the hello component, as in [tool](../tool).
 - `calculator` is a remote toolset with the tools of an MCP server, declared with `[mcp-toolset]`
   as in [mcp-toolset](../mcp-toolset).
-  `run.sh` starts the server from the [calculator](../calculator) example on port 3001.
+  `run.sh` starts the server from the [calculator](../mcp-server/calculator) example on port 3001.
 
 Each import is satisfied by the component with its name.
 

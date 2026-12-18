@@ -1,0 +1,3 @@
+[overrides]
+"wasi:otel" = { path = "../../mcp/wit/overrides/wasi-otel" }
+"composable:tools" = { path = "../wit" }

@@ -51,6 +51,8 @@ impl exports::composable::tools::toolset::Guest for McpToolset {
     }
 }
 
+const INTERNAL_ERROR: i32 = -32603;
+
 // Read a configuration value by key, returning None when unset.
 fn config_get(key: &str) -> Option<String> {
     wasi::config::store::get(key).ok().flatten()
@@ -59,7 +61,7 @@ fn config_get(key: &str) -> Option<String> {
 // A required configuration value, as a `tool-error` when unset.
 fn required_config(key: &str) -> Result<String, ToolError> {
     config_get(key).ok_or_else(|| ToolError {
-        code: -32000,
+        code: INTERNAL_ERROR,
         message: format!("missing required config: {key}"),
         data: None,
     })
@@ -68,7 +70,7 @@ fn required_config(key: &str) -> Result<String, ToolError> {
 // A failure to reach the server, as distinct from one the server reported.
 fn transport_error(message: String) -> ToolError {
     ToolError {
-        code: -32000,
+        code: INTERNAL_ERROR,
         message,
         data: None,
     }
