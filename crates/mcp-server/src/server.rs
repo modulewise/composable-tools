@@ -1,24 +1,18 @@
 //! MCP server: serves `tools/list` and `tools/call` over Streamable HTTP.
 //!
-//! On `tools/call`, the request flow is:
+//! Each server wraps a `HostToolset` of components exporting
+//! `composable:tools/tool` or `composable:tools/toolset`. On `tools/call`:
 //!
-//! 1. Build inbound Message from `arguments` (body) and `_meta` selected
-//!    by `propagate-request-meta` (headers).
-//! 2. For component-backed tools, the resolved `MessageMapper` applies
-//!    the inbound side of the WIT-bridging pipeline (`param-mapping`,
-//!    `param-encoding`), invokes the function, then applies the outbound
-//!    side (`result-decoding`, `result-mapping`) to produce a reply
-//!    Message. For channel-backed tools, the Message is published and
-//!    the reply Message is awaited. The subscription on the other side
-//!    runs the same pipeline.
-//! 3. Build the `CallToolResult` from the reply Message: body becomes
-//!    `structuredContent`, and headers selected by
-//!    `propagate-result-meta` are emitted as `_meta` entries (also on
-//!    the error path).
+//! 1. Validate `arguments` against the tool's input schema.
+//! 2. Forward `arguments` and `_meta` entries selected by
+//!    `propagate-request-meta` (plus tracing keys from `PROPAGATION_CONTEXT`)
+//!    to `HostToolset::call`.
+//! 3. Validate any returned `structuredContent` against the tool's output
+//!    schema and emit `_meta` entries selected by `propagate-result-meta`.
 //!
-//! Trace context is propagated through `_meta` `traceparent` on the
-//! request side and through the `PROPAGATION_CONTEXT` task-local on the
-//! component side.
+//! Trace context is extracted from `_meta` (`traceparent` / `tracestate` /
+//! `baggage`) on the request side and passed into component invocations through
+//! the `PROPAGATION_CONTEXT` task-local.
 
 use anyhow::Result;
 use opentelemetry::KeyValue;
@@ -45,19 +39,21 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 use crate::origin::{OriginPolicy, validate_origin};
-use crate::service::{ResolvedTool, ResolvedToolTarget};
+use crate::service::ResolvedTool;
 use crate::tools;
 use composable_runtime::{
-    ComponentError, ComponentHost, Message, MessageBuilder, MessageHeaders, MessagePublisher,
-    PROPAGATED_HEADERS, PROPAGATION_CONTEXT, PropagatedHeader, PropagationContext, Val, schema,
+    ComponentError, PROPAGATED_HEADERS, PROPAGATION_CONTEXT, PropagatedHeader, PropagationContext,
+    Val,
 };
-use composable_tools::{TOOL_CALL, meta_entries};
+use composable_tools::{HostToolset, meta_entries};
 
 #[derive(Clone)]
 pub struct McpServer {
-    tools: HashMap<String, ResolvedTool>,
-    component_host: Arc<dyn ComponentHost>,
-    publisher: Option<Arc<dyn MessagePublisher>>,
+    toolset: Arc<HostToolset>,
+    tools: Vec<ResolvedTool>,
+    tool_index: HashMap<String, usize>,
+    propagate_request_meta: Vec<PropagatedHeader>,
+    propagate_result_meta: Vec<PropagatedHeader>,
     addr: SocketAddr,
     origin_policy: OriginPolicy,
     tracer_provider: Option<Arc<SdkTracerProvider>>,
@@ -65,17 +61,25 @@ pub struct McpServer {
 
 impl McpServer {
     pub fn new(
-        tools: HashMap<String, ResolvedTool>,
-        component_host: Arc<dyn ComponentHost>,
-        publisher: Option<Arc<dyn MessagePublisher>>,
+        toolset: Arc<HostToolset>,
+        tools: Vec<ResolvedTool>,
+        propagate_request_meta: Vec<PropagatedHeader>,
+        propagate_result_meta: Vec<PropagatedHeader>,
         addr: SocketAddr,
         origin_policy: OriginPolicy,
         tracer_provider: Option<SdkTracerProvider>,
     ) -> Self {
+        let tool_index = tools
+            .iter()
+            .enumerate()
+            .map(|(index, resolved)| (resolved.tool.name.to_string(), index))
+            .collect();
         Self {
+            toolset,
             tools,
-            component_host,
-            publisher,
+            tool_index,
+            propagate_request_meta,
+            propagate_result_meta,
             addr,
             origin_policy,
             tracer_provider: tracer_provider.map(Arc::new),
@@ -200,12 +204,13 @@ impl McpServer {
         meta: Option<&MetaObject>,
         context: Option<HashMap<String, String>>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let Some(resolved) = self.tools.get(tool_name) else {
+        let Some(&index) = self.tool_index.get(tool_name) else {
             return Err(rmcp::ErrorData::invalid_params(
                 format!("Unknown tool: {tool_name}"),
                 None,
             ));
         };
+        let resolved = &self.tools[index];
 
         // Input validation errors are tool execution errors, which the
         // model can correct.
@@ -217,114 +222,46 @@ impl McpServer {
             .into());
         }
 
-        // Build the inbound Message:
-        //   - body = arguments as JSON
-        //   - headers = declared propagate-request-meta entries
-        //     (plus the tracing keys merged within MessageBuilder)
         let dispatch = async {
-            // A `tool` component takes the arguments and `_meta` directly and
-            // responds with a result, so no Message or mapping applies.
-            if let ResolvedToolTarget::Tool { component_name } = &resolved.target {
-                return self
-                    .call_tool_component(component_name, resolved, arguments, meta)
-                    .await;
-            }
+            let arguments = serde_json::to_string(arguments)
+                .map_err(|e| server_error(format!("failed to serialize MCP arguments: {e}")))?;
+            let entries = request_meta_entries(meta, &self.propagate_request_meta);
+            let request = serde_json::json!({
+                "name": tool_name,
+                "arguments": arguments,
+                "meta": meta_entries(entries),
+            });
 
-            let message =
-                build_message_from_mcp_call(arguments, meta, &resolved.propagate_request_meta)
-                    .map_err(server_error)?;
-
-            // Propagation entries (PROPAGATED_HEADERS) read from the inbound
-            // Message carry over to the reply Message. A tool execution error
-            // includes the same entries a successful reply would.
-            let propagated = propagated_headers(&message);
-            let execution_error = |text: String| -> Result<CallToolResponse, rmcp::ErrorData> {
-                Ok(tool_execution_error(text, &propagated, &resolved.propagate_result_meta).into())
-            };
-
-            let reply = match &resolved.target {
-                ResolvedToolTarget::Tool { .. } => unreachable!("handled above"),
-                ResolvedToolTarget::Component {
-                    component_name,
-                    mapper,
-                } => {
-                    // Arguments that pass the input schema can still fail
-                    // conversion to the function's WIT types, which the
-                    // model can correct.
-                    let invocation = match mapper.to_invocation(&message) {
-                        Ok(invocation) => invocation,
-                        Err(e) => return execution_error(e),
-                    };
-                    let wit_result = match self
-                        .component_host
-                        .invoke(
-                            component_name,
-                            invocation.function_key.as_str(),
-                            invocation.args.into_iter().map(Val::Json).collect(),
-                            None,
-                        )
-                        .await
-                    {
-                        Ok(v) => v,
-                        // The function's `err` is a tool execution error.
-                        // Anything else is a server error.
-                        Err(e) => {
-                            return match e.downcast::<ComponentError>() {
-                                Ok(error) => execution_error(error_text(&error)),
-                                Err(e) => Err(server_error(e.to_string())),
-                            };
-                        }
-                    };
-                    // The reply mapper is JSON-based.
-                    let wit_result = match wit_result {
-                        Some(value) => {
-                            value.into_json().map_err(|e| server_error(e.to_string()))?
-                        }
-                        None => serde_json::Value::Null,
-                    };
-                    mapper
-                        .from_invocation_result(&wit_result, propagated.clone())
-                        .map_err(server_error)?
-                }
-                ResolvedToolTarget::Channel { channel } => {
-                    let Some(publisher) = &self.publisher else {
-                        return Err(server_error(
-                            "Channel-backed tools require messaging support",
-                        ));
-                    };
-                    // Failing to reach the channel and its subscriber is a
-                    // tool execution error, which may succeed on a retry.
-                    let return_address = match publisher.publish_request(channel, message).await {
-                        Ok(return_address) => return_address,
-                        Err(e) => {
-                            return execution_error(format!(
-                                "Failed to publish to channel '{channel}': {e}"
-                            ));
-                        }
-                    };
-                    match return_address.take().await {
-                        Ok(reply) => reply,
-                        Err(e) => {
-                            return execution_error(format!(
-                                "Failed to receive reply for request to channel '{channel}': {e}"
-                            ));
-                        }
-                    }
+            // A `tool-error` is the JSON-RPC error the tool reports. Anything
+            // that breaks the `composable:tools` contract is a server error.
+            let returned = match self.toolset.call(request).await {
+                Ok(value) => value,
+                Err(e) => {
+                    return Err(match e.downcast::<ComponentError>() {
+                        Ok(ComponentError {
+                            value: Some(Val::Json(error)),
+                        }) => tools::tool_error(&error).unwrap_or_else(|e| {
+                            server_error(format!("{tool_name}: invalid tool-error: {e}"))
+                        }),
+                        Ok(error) => server_error(format!("{tool_name}: {error}")),
+                        Err(e) => server_error(format!("{tool_name}: {e}")),
+                    });
                 }
             };
 
-            build_mcp_result_from_message(
-                reply,
-                &resolved.tool,
+            let result = tools::call_tool_result(&returned)
+                .map_err(|e| server_error(format!("{tool_name}: {e}")))?;
+
+            validate_structured_content(
+                result,
                 &resolved.output_validator,
-                &resolved.propagate_result_meta,
+                &self.propagate_result_meta,
             )
             .map(Into::into)
         };
 
-        // Establish the propagation scope around dispatch so any Message
-        // construction in the scope picks up tracing keys via MessageBuilder's
-        // task-local auto-merge, and so downstream invocation has the context.
+        // Establish the propagation scope around dispatch so downstream
+        // invocations have the tracing context.
         match context {
             Some(entries) if !entries.is_empty() => {
                 let ctx = PropagationContext { entries };
@@ -332,67 +269,6 @@ impl McpServer {
             }
             _ => dispatch.await,
         }
-    }
-
-    /// Call a component exporting `composable:tools/tool`.
-    async fn call_tool_component(
-        &self,
-        component_name: &str,
-        resolved: &ResolvedTool,
-        arguments: &JsonObject,
-        meta: Option<&MetaObject>,
-    ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let arguments = serde_json::to_string(arguments)
-            .map_err(|e| server_error(format!("failed to serialize MCP arguments: {e}")))?;
-
-        let entries = request_meta_entries(meta, &resolved.propagate_request_meta);
-
-        let returned = self
-            .component_host
-            .invoke(
-                component_name,
-                TOOL_CALL,
-                vec![
-                    Val::Json(serde_json::Value::String(arguments)),
-                    Val::Json(meta_entries(entries)),
-                ],
-                None,
-            )
-            .await;
-
-        // A `tool-error` is the JSON-RPC error the tool reports. Anything that
-        // breaks the `composable:tools/tool` contract is a server error.
-        let returned = match returned {
-            Ok(Some(value)) => value,
-            Ok(None) => {
-                return Err(server_error(format!(
-                    "{component_name}: {TOOL_CALL} returned nothing"
-                )));
-            }
-            Err(e) => {
-                return Err(match e.downcast::<ComponentError>() {
-                    Ok(ComponentError {
-                        value: Some(Val::Json(error)),
-                    }) => tools::tool_error(&error).unwrap_or_else(|e| {
-                        server_error(format!("{component_name}: invalid tool-error: {e}"))
-                    }),
-                    Ok(error) => server_error(format!("{component_name}: {error}")),
-                    Err(e) => server_error(format!("{component_name}: {e}")),
-                });
-            }
-        };
-        let returned = returned
-            .into_json()
-            .map_err(|e| server_error(format!("{component_name}: {e}")))?;
-        let result = tools::call_tool_result(&returned)
-            .map_err(|e| server_error(format!("{component_name}: {e}")))?;
-
-        validate_structured_content(
-            result,
-            &resolved.output_validator,
-            &resolved.propagate_result_meta,
-        )
-        .map(Into::into)
     }
 }
 
@@ -465,19 +341,6 @@ fn server_error(message: impl Into<String>) -> rmcp::ErrorData {
     rmcp::ErrorData::internal_error(message.into(), None)
 }
 
-// An `isError` result for a tool execution error, with the `_meta` entries
-// propagate-result-meta selects from the given headers.
-fn tool_execution_error(
-    text: String,
-    headers: &HashMap<String, String>,
-    propagate_result_meta: &[PropagatedHeader],
-) -> CallToolResult {
-    apply_meta(
-        CallToolResult::error(vec![ContentBlock::text(text)]),
-        selected_result_meta(|name| headers.get(name).cloned(), propagate_result_meta),
-    )
-}
-
 /// The protocol versions this server supports: those with output schemas,
 /// structured content and resource links.
 const SUPPORTED_PROTOCOL_VERSIONS: &[ProtocolVersion] = &[
@@ -519,30 +382,6 @@ fn legacy_result(mut result: CallToolResult) -> CallToolResult {
     result
 }
 
-// The `_meta` entries propagate-result-meta selects from a set of headers,
-// each keyed by its target name.
-fn selected_result_meta(
-    header: impl Fn(&str) -> Option<String>,
-    propagate_result_meta: &[PropagatedHeader],
-) -> Option<MetaObject> {
-    let mut map = serde_json::Map::new();
-    for entry in propagate_result_meta {
-        if let Some(value) = header(entry.source()) {
-            map.insert(entry.target().to_string(), serde_json::Value::String(value));
-        }
-    }
-    (!map.is_empty()).then_some(MetaObject(map))
-}
-
-// The text of an `isError` result for a function's WIT `err` value.
-fn error_text(error: &ComponentError) -> String {
-    match &error.value {
-        Some(Val::Json(serde_json::Value::String(text))) => text.clone(),
-        Some(Val::Json(value)) => value.to_string(),
-        _ => error.to_string(),
-    }
-}
-
 // The `_meta` to include with a result.
 fn result_meta(
     returned: Option<&MetaObject>,
@@ -556,153 +395,6 @@ fn result_meta(
         }
     }
     (!map.is_empty()).then_some(MetaObject(map))
-}
-
-// Extract PROPAGATED_HEADERS from a Message into a HashMap.
-fn propagated_headers(msg: &Message) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    for key in PROPAGATED_HEADERS {
-        if let Some(val) = msg.headers().get::<&str>(key) {
-            out.insert((*key).to_string(), val.to_string());
-        }
-    }
-    out
-}
-
-// Build a `Message` from an MCP `tools/call` invocation.
-//
-// - Body: `arguments` serialized as JSON, content-type `application/json`.
-// - Headers: for each `propagate-request-meta` entry, look up the source
-//   `_meta` key on the request and write its string value into the Message
-//   headers under the entry's target name (the source if no rename).
-//   Non-string `_meta` values are skipped with a warning.
-//
-// Well-known tracing keys (PROPAGATED_HEADERS) are not handled by this
-// helper. They flow via `MessageBuilder::build`'s task-local auto-merge
-// when the caller has established a `PROPAGATION_CONTEXT` scope around the
-// build site.
-fn build_message_from_mcp_call(
-    arguments: &JsonObject,
-    meta: Option<&MetaObject>,
-    propagate_request_meta: &[PropagatedHeader],
-) -> Result<Message, String> {
-    let body = serde_json::to_vec(arguments)
-        .map_err(|e| format!("failed to serialize MCP arguments: {e}"))?;
-
-    let mut builder =
-        MessageBuilder::new(body).header(MessageHeaders::CONTENT_TYPE, "application/json");
-
-    if let Some(m) = meta {
-        for entry in propagate_request_meta {
-            match m.0.get(entry.source()) {
-                Some(serde_json::Value::String(s)) => {
-                    builder = builder.header(entry.target(), s.as_str());
-                }
-                Some(other) => {
-                    tracing::warn!(
-                        meta_key = %entry.source(),
-                        value_type = ?other,
-                        "skipping non-string _meta entry declared in propagate-request-meta"
-                    );
-                }
-                None => {}
-            }
-        }
-    }
-
-    Ok(builder.build())
-}
-
-// Build a `CallToolResult` from a reply `Message`.
-//
-// The reply Message body is expected to be JSON. MCP publishes channel
-// requests as JSON, and the subscription activator's
-// `from_invocation_result` produces a JSON-bodied reply.
-//
-// Behavior:
-// - If `tool.output_schema` is `None`: a text-content success result with
-//   the body as the raw string when it is a JSON string, otherwise a
-//   pretty-printed JSON form.
-// - If `tool.output_schema` is `Some`: parse the body as JSON, apply
-//   tolerant-reader coercion (`schema::coerce_value`), validate against the
-//   provided `output_validator` if present, and return a structured success
-//   result. When the output schema is a single `array`-typed or `oneOf`
-//   property, the body value is wrapped under that property name.
-// - A body that is not JSON, cannot be coerced, or does not conform to the
-//   output schema is a server error.
-//
-// `result<T, E>` to `isError` mapping is NOT handled here. The runtime's
-// `invoke` returns a WIT `err` as a `ComponentError`, which the caller reports
-// as an `isError` result before any reply Message exists.
-fn build_mcp_result_from_message(
-    msg: Message,
-    tool: &Tool,
-    output_validator: &Option<jsonschema::Validator>,
-    propagate_result_meta: &[PropagatedHeader],
-) -> Result<CallToolResult, rmcp::ErrorData> {
-    // The _meta entries to emit on the result, read from the reply Message's
-    // headers.
-    let result_meta = selected_result_meta(
-        |name| {
-            msg.headers()
-                .get::<&str>(name)
-                .map(|value| value.to_string())
-        },
-        propagate_result_meta,
-    );
-
-    let parsed: serde_json::Value = if msg.body().is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::from_slice(msg.body())
-            .map_err(|e| server_error(format!("reply body is not valid JSON: {e}")))?
-    };
-
-    let Some(schema) = tool.output_schema.as_ref() else {
-        let text = match &parsed {
-            serde_json::Value::String(s) => s.clone(),
-            other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
-        };
-        return Ok(apply_meta(
-            CallToolResult::success(vec![ContentBlock::text(text)]),
-            result_meta,
-        ));
-    };
-
-    let schema_value = serde_json::Value::Object((**schema).clone());
-
-    // McpMapper (schema-time) wraps WIT return types that JSON-render as
-    // a bare array or variant (oneOf) under a property name, since MCP
-    // `structuredContent` must be a JSON object. The property name comes
-    // from a pluralized item type name when available, or a literal
-    // fallback (`items`, `tuple`, `result`). When the advertised schema
-    // shows that wrapping (a single array-typed or oneOf-shaped
-    // property), wrap the runtime body the same way so coercion and
-    // validation operate on a value whose shape matches the schema.
-    let mut wrapped = if let Some(properties) =
-        schema_value.get("properties").and_then(|p| p.as_object())
-        && properties.len() == 1
-        && let Some((property_name, property_schema)) = properties.iter().next()
-        && (property_schema.get("type").and_then(|t| t.as_str()) == Some("array")
-            || property_schema.get("oneOf").is_some())
-    {
-        serde_json::json!({ property_name: parsed })
-    } else {
-        parsed
-    };
-
-    schema::coerce_value(&mut wrapped, &schema_value)
-        .map_err(|e| server_error(format!("failed to coerce reply body to output-schema: {e}")))?;
-
-    if let Some(validator) = output_validator
-        && let Err(error) = validator.validate(&wrapped)
-    {
-        return Err(server_error(format!(
-            "reply body does not conform to output-schema: {error}"
-        )));
-    }
-
-    Ok(apply_meta(CallToolResult::structured(wrapped), result_meta))
 }
 
 // Attach the optional Meta to a CallToolResult.
@@ -830,7 +522,7 @@ impl ServerHandler for McpServer {
         let legacy = is_legacy(context.protocol_version());
         let tools = self
             .tools
-            .values()
+            .iter()
             .map(|r| r.tool.clone())
             .map(|tool| if legacy { legacy_tool(tool) } else { tool })
             .collect();
@@ -900,12 +592,22 @@ pub fn build_tracer_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mapper::McpMapper;
-    use composable_runtime::Runtime;
+    use crate::config::McpServerConfig;
+    use crate::service::resolve_tools;
+    use composable_runtime::{
+        Component, ComponentHost, ComponentInstance, ComponentInvoker, ComponentMetadata, Export,
+        Interface, InterfaceName, Selector,
+    };
+    use composable_tools::{TOOL_CALL, TOOL_METADATA, TOOLSET_CALL, TOOLSET_LIST};
     use rmcp::model::ClientConfig;
     use rmcp::{ClientHandler, ClientServiceExt, ServiceExt};
-    use std::io::Write as _;
-    use tempfile::Builder;
+    use serde_json::{Value, json};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    const TOOL_IFACE: &str = "composable:tools/tool@0.2.0";
+    const TOOLSET_IFACE: &str = "composable:tools/toolset@0.2.0";
 
     macro_rules! args {
         ($($json:tt)+) => {
@@ -913,376 +615,237 @@ mod tests {
         };
     }
 
-    fn meta(value: serde_json::Value) -> MetaObject {
+    fn meta(value: Value) -> MetaObject {
         MetaObject(value.as_object().unwrap().clone())
     }
 
-    #[test]
-    fn build_message_serializes_arguments_as_json_body() {
-        let arguments = args!({ "x": 5, "y": "hi" });
-        let msg = build_message_from_mcp_call(&arguments, None, &[]).unwrap();
-        assert_eq!(msg.headers().content_type(), Some("application/json"));
-        let parsed: serde_json::Value = serde_json::from_slice(msg.body()).unwrap();
-        assert_eq!(parsed, serde_json::json!({ "x": 5, "y": "hi" }));
+    type HandlerFn = Arc<dyn Fn(Vec<Value>) -> Result<Value> + Send + Sync>;
+
+    // A mock ComponentHost for testing McpServer over `composable:tools/tool`
+    // and `composable:tools/toolset` components without compiling Wasm.
+    #[derive(Default)]
+    struct MockHost {
+        components: HashMap<String, Component>,
+        handlers: HashMap<(String, String), HandlerFn>,
+        invocations: Mutex<Vec<(String, String, Vec<Value>)>>,
+    }
+
+    impl MockHost {
+        fn add_component(mut self, name: &str, exports: &[&str], labels: &[(&str, &str)]) -> Self {
+            self.components.insert(
+                name.to_string(),
+                Component {
+                    metadata: ComponentMetadata {
+                        name: name.to_string(),
+                        namespace: None,
+                        package: None,
+                        labels: labels
+                            .iter()
+                            .map(|(k, v)| (k.to_string(), v.to_string()))
+                            .collect(),
+                        dependents: None,
+                        exports: exports
+                            .iter()
+                            .map(|interface| Export {
+                                name: interface.to_string(),
+                                interface: Some(Interface {
+                                    name: Some(InterfaceName::parse(interface).unwrap()),
+                                }),
+                            })
+                            .collect(),
+                    },
+                    functions: HashMap::new(),
+                },
+            );
+            self
+        }
+
+        fn on(
+            mut self,
+            component: &str,
+            function: &str,
+            handler: impl Fn(Vec<Value>) -> Result<Value> + Send + Sync + 'static,
+        ) -> Self {
+            self.handlers.insert(
+                (component.to_string(), function.to_string()),
+                Arc::new(handler),
+            );
+            self
+        }
+
+        fn returns(self, component: &str, function: &str, value: Value) -> Self {
+            self.on(component, function, move |_| Ok(value.clone()))
+        }
+    }
+
+    impl ComponentInvoker for MockHost {
+        fn invoke<'a>(
+            &'a self,
+            component_name: &'a str,
+            function_name: &'a str,
+            args: Vec<Val>,
+            _env: Option<HashMap<String, String>>,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<Val>>> + Send + 'a>> {
+            Box::pin(async move {
+                let args = args
+                    .into_iter()
+                    .map(Val::into_json)
+                    .collect::<Result<Vec<_>>>()?;
+                self.invocations.lock().unwrap().push((
+                    component_name.to_string(),
+                    function_name.to_string(),
+                    args.clone(),
+                ));
+                let key = (component_name.to_string(), function_name.to_string());
+                let handler = self.handlers.get(&key).ok_or_else(|| {
+                    anyhow::anyhow!("no handler for {component_name}:{function_name}")
+                })?;
+                handler(args).map(|v| Some(Val::Json(v)))
+            })
+        }
+    }
+
+    impl ComponentHost for MockHost {
+        fn get_component(&self, name: &str) -> Option<&Component> {
+            self.components.get(name)
+        }
+
+        fn list_components(&self, selector: Option<&Selector>) -> Vec<&Component> {
+            self.components
+                .values()
+                .filter(|c| selector.is_none_or(|s| s.matches(&c.metadata.to_selectable())))
+                .collect()
+        }
+
+        fn instantiate<'a>(
+            &'a self,
+            component_name: &'a str,
+            _env: Option<HashMap<String, String>>,
+        ) -> Pin<Box<dyn Future<Output = Result<ComponentInstance>> + Send + 'a>> {
+            Box::pin(async move { anyhow::bail!("{component_name} has no bytes to instantiate") })
+        }
+    }
+
+    fn tool_metadata(name: &str, input_schema: &str, output_schema: Option<&str>) -> Value {
+        json!({
+            "name": name,
+            "title": null,
+            "description": format!("Tool {name}"),
+            "input-schema": input_schema,
+            "output-schema": output_schema,
+            "annotations": null,
+            "meta": []
+        })
+    }
+
+    fn text_result(text: &str, structured: Option<&str>, is_error: bool, meta: Value) -> Value {
+        json!({
+            "content": [{ "type": "text", "value": { "text": text, "annotations": null, "meta": [] } }],
+            "is-error": is_error,
+            "structured-content": structured,
+            "meta": meta
+        })
+    }
+
+    // A `tool` component adding 2 to `x` (returning structured number JSON).
+    fn add_two_host(output_schema: Option<&str>) -> Arc<MockHost> {
+        let input = r#"{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}"#;
+        let structured = output_schema.is_some();
+        Arc::new(
+            MockHost::default()
+                .add_component("add-two", &[TOOL_IFACE], &[])
+                .returns(
+                    "add-two",
+                    TOOL_METADATA,
+                    tool_metadata("add-two", input, output_schema),
+                )
+                .on("add-two", TOOL_CALL, move |args| {
+                    let parsed: Value = serde_json::from_str(args[0].as_str().unwrap())?;
+                    let x = parsed["x"].as_i64().unwrap();
+                    let sum = (x + 2).to_string();
+                    Ok(text_result(
+                        &sum,
+                        structured.then_some(sum.as_str()),
+                        false,
+                        json!([]),
+                    ))
+                }),
+        )
+    }
+
+    fn server_config(
+        tool_selector: Option<&str>,
+        propagate_request_meta: Vec<PropagatedHeader>,
+        propagate_result_meta: Vec<PropagatedHeader>,
+    ) -> McpServerConfig {
+        McpServerConfig {
+            name: "test".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            allowed_origins: None,
+            tool_selector: tool_selector.map(|s| Selector::parse(s).unwrap()),
+            propagate_request_meta,
+            propagate_result_meta,
+            otlp_endpoint: None,
+            otlp_protocol: "grpc".to_string(),
+        }
+    }
+
+    async fn build_test_server(host: Arc<dyn ComponentHost>) -> McpServer {
+        build_test_server_with(host, server_config(None, Vec::new(), Vec::new())).await
+    }
+
+    async fn build_test_server_with(
+        host: Arc<dyn ComponentHost>,
+        config: McpServerConfig,
+    ) -> McpServer {
+        let (toolset, tools) = resolve_tools(&config, host).await.unwrap();
+        let dummy_addr = "127.0.0.1:0".parse().unwrap();
+        McpServer::new(
+            toolset,
+            tools,
+            config.propagate_request_meta,
+            config.propagate_result_meta,
+            dummy_addr,
+            OriginPolicy::AllowAll,
+            None,
+        )
     }
 
     #[test]
-    fn build_message_attaches_declared_propagate_meta_entries() {
-        let arguments = args!({});
-        let m = meta(serde_json::json!({
+    fn request_meta_entries_forwards_declared_keys_and_skips_non_strings() {
+        let m = meta(json!({
             "io.example.tools/foo": "bar",
             "com.example.auth/token": "tok-123",
+            "io.example/object-value": { "nested": 1 },
             "dev.unrelated/key": "ignored"
         }));
         let propagate = vec![
             PropagatedHeader::parse("io.example.tools/foo").unwrap(),
-            PropagatedHeader::parse("com.example.auth/token").unwrap(),
-        ];
-        let msg = build_message_from_mcp_call(&arguments, Some(&m), &propagate).unwrap();
-        assert_eq!(
-            msg.headers().get::<&str>("io.example.tools/foo"),
-            Some("bar")
-        );
-        assert_eq!(
-            msg.headers().get::<&str>("com.example.auth/token"),
-            Some("tok-123")
-        );
-        assert!(msg.headers().get::<&str>("dev.unrelated/key").is_none());
-    }
-
-    #[test]
-    fn build_message_skips_non_string_propagate_meta_entries() {
-        let arguments = args!({});
-        let m = meta(serde_json::json!({
-            "io.example/object-value": { "nested": 1 },
-            "io.example/string-value": "ok"
-        }));
-        let propagate = vec![
+            PropagatedHeader::parse("com.example.auth/token as auth-token").unwrap(),
             PropagatedHeader::parse("io.example/object-value").unwrap(),
-            PropagatedHeader::parse("io.example/string-value").unwrap(),
         ];
-        let msg = build_message_from_mcp_call(&arguments, Some(&m), &propagate).unwrap();
-        assert!(
-            msg.headers()
-                .get::<&str>("io.example/object-value")
-                .is_none()
-        );
+        let entries = request_meta_entries(Some(&m), &propagate);
         assert_eq!(
-            msg.headers().get::<&str>("io.example/string-value"),
-            Some("ok")
+            entries,
+            vec![
+                ("io.example.tools/foo".to_string(), "bar".to_string()),
+                ("auth-token".to_string(), "tok-123".to_string()),
+            ]
         );
-    }
-
-    #[test]
-    fn build_message_with_no_meta_and_no_propagate() {
-        let arguments = args!({ "a": 1 });
-        let msg = build_message_from_mcp_call(&arguments, None, &[]).unwrap();
-        // body and content-type only (plus id + timestamp from MessageBuilder).
-        assert_eq!(msg.headers().content_type(), Some("application/json"));
-        let parsed: serde_json::Value = serde_json::from_slice(msg.body()).unwrap();
-        assert_eq!(parsed, serde_json::json!({ "a": 1 }));
-    }
-
-    // Build a Tool with the given output schema. Input schema is a trivial
-    // empty object since these tests don't exercise input validation.
-    fn tool_with_output_schema(output_schema: Option<serde_json::Value>) -> Tool {
-        let input_schema = serde_json::json!({ "type": "object" })
-            .as_object()
-            .unwrap()
-            .clone();
-        let mut tool = Tool::new_with_raw("test".to_string(), Some("test".into()), input_schema)
-            .with_title("test".to_string());
-        if let Some(schema) = output_schema.and_then(|s| s.as_object().cloned()) {
-            tool = tool.with_raw_output_schema(schema.into());
-        }
-        tool
-    }
-
-    // Build a Message with the given JSON body.
-    fn reply_msg(body: serde_json::Value) -> Message {
-        let bytes = serde_json::to_vec(&body).unwrap();
-        MessageBuilder::new(bytes)
-            .header(MessageHeaders::CONTENT_TYPE, "application/json")
-            .build()
-    }
-
-    #[test]
-    fn build_result_no_schema_returns_text() {
-        let tool = tool_with_output_schema(None);
-        let msg = reply_msg(serde_json::json!({ "value": 42 }));
-        let r = build_mcp_result_from_message(msg, &tool, &None, &[]).unwrap();
-        assert!(!r.is_error.unwrap_or(false));
-        let text = r.content[0].as_text().unwrap().text.clone();
-        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(parsed, serde_json::json!({ "value": 42 }));
-    }
-
-    #[test]
-    fn build_result_no_schema_returns_string_body_raw() {
-        let tool = tool_with_output_schema(None);
-        let msg = reply_msg(serde_json::json!("hello, world"));
-        let r = build_mcp_result_from_message(msg, &tool, &None, &[]).unwrap();
-        let text = r.content[0].as_text().unwrap().text.clone();
-        // A JSON string body returns the raw string, not JSON-quoted.
-        assert_eq!(text, "hello, world");
-    }
-
-    #[test]
-    fn build_result_with_object_schema_returns_structured() {
-        let schema = serde_json::json!({
-            "type": "object",
-            "properties": { "name": { "type": "string" } },
-            "required": ["name"]
-        });
-        let tool = tool_with_output_schema(Some(schema));
-        let msg = reply_msg(serde_json::json!({ "name": "Alice" }));
-        let r = build_mcp_result_from_message(msg, &tool, &None, &[]).unwrap();
-        assert!(!r.is_error.unwrap_or(false));
-        let structured = r.structured_content.unwrap();
-        assert_eq!(structured, serde_json::json!({ "name": "Alice" }));
-    }
-
-    #[test]
-    fn build_result_coerces_via_schema_then_returns_structured() {
-        // Schema declares `kv` as string; body has it as an object.
-        // schema::coerce_value stringifies that nested value.
-        let schema = serde_json::json!({
-            "type": "object",
-            "properties": {
-                "name": { "type": "string" },
-                "kv": { "type": "string" }
-            }
-        });
-        let tool = tool_with_output_schema(Some(schema));
-        let msg = reply_msg(serde_json::json!({
-            "name": "Alice",
-            "kv": { "k": 1 }
-        }));
-        let r = build_mcp_result_from_message(msg, &tool, &None, &[]).unwrap();
-        assert!(!r.is_error.unwrap_or(false));
-        let structured = r.structured_content.unwrap();
-        assert_eq!(structured["name"], serde_json::json!("Alice"));
-        assert_eq!(structured["kv"], serde_json::json!("{\"k\":1}"));
-    }
-
-    #[test]
-    fn build_result_with_oneof_wrapper_schema_and_validator_succeeds() {
-        // Wrapper shape from McpMapper for `option<T>`: single property
-        // (`result`) whose schema is oneOf [T, null]. The body returned
-        // by the WIT call is the bare oneOf value (e.g. a string or null);
-        // detection + wrap must produce `{ "result": <body> }` so it
-        // validates against the wrapped schema.
-        let schema = serde_json::json!({
-            "type": "object",
-            "properties": {
-                "result": {
-                    "oneOf": [
-                        { "type": "string" },
-                        { "type": "null" }
-                    ]
-                }
-            },
-            "required": ["result"]
-        });
-        let validator = Some(jsonschema::validator_for(&schema).unwrap());
-        let tool = tool_with_output_schema(Some(schema));
-        let body = serde_json::json!("hello");
-        let msg = reply_msg(body.clone());
-        let r = build_mcp_result_from_message(msg, &tool, &validator, &[]).unwrap();
-        assert!(
-            !r.is_error.unwrap_or(false),
-            "expected success, got error: {:?}",
-            r.content
-                .first()
-                .and_then(|c| c.as_text().map(|t| t.text.clone())),
-        );
-        let structured = r.structured_content.unwrap();
-        assert_eq!(structured, serde_json::json!({ "result": body }));
-    }
-
-    #[test]
-    fn build_result_with_array_wrapper_schema_and_validator_succeeds() {
-        // A WIT `list<T>` returns a bare array, but the schema advertised to
-        // MCP is the wrapped object (single property of array type).
-        let schema = serde_json::json!({
-            "type": "object",
-            "properties": {
-                "users": {
-                    "type": "array",
-                    "items": { "type": "object" }
-                }
-            },
-            "required": ["users"]
-        });
-        let validator = Some(jsonschema::validator_for(&schema).unwrap());
-        let tool = tool_with_output_schema(Some(schema));
-        let body = serde_json::json!([{ "name": "Alice" }, { "name": "Bob" }]);
-        let msg = reply_msg(body.clone());
-        let r = build_mcp_result_from_message(msg, &tool, &validator, &[]).unwrap();
-        assert!(
-            !r.is_error.unwrap_or(false),
-            "expected success, got error: {:?}",
-            r.content
-                .first()
-                .and_then(|c| c.as_text().map(|t| t.text.clone())),
-        );
-        let structured = r.structured_content.unwrap();
-        assert_eq!(structured, serde_json::json!({ "users": body }));
-    }
-
-    #[test]
-    fn build_result_with_validator_rejects_non_conformant() {
-        let schema = serde_json::json!({
-            "type": "object",
-            "properties": { "name": { "type": "string" } },
-            "required": ["name"]
-        });
-        let validator = Some(jsonschema::validator_for(&schema).unwrap());
-        let tool = tool_with_output_schema(Some(schema));
-        // Body lacks the required `name` property.
-        let msg = reply_msg(serde_json::json!({ "wrong": "field" }));
-        let error = build_mcp_result_from_message(msg, &tool, &validator, &[]).unwrap_err();
-        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
-        assert!(
-            error.message.contains("does not conform to output-schema"),
-            "unexpected error message: {}",
-            error.message
-        );
-    }
-
-    #[test]
-    fn build_result_with_validator_accepts_conformant() {
-        let schema = serde_json::json!({
-            "type": "object",
-            "properties": { "name": { "type": "string" } },
-            "required": ["name"]
-        });
-        let validator = Some(jsonschema::validator_for(&schema).unwrap());
-        let tool = tool_with_output_schema(Some(schema));
-        let msg = reply_msg(serde_json::json!({ "name": "Alice" }));
-        let r = build_mcp_result_from_message(msg, &tool, &validator, &[]).unwrap();
-        assert!(!r.is_error.unwrap_or(false));
-    }
-
-    #[test]
-    fn build_result_invalid_json_body_is_error() {
-        let tool = tool_with_output_schema(None);
-        let msg = MessageBuilder::new(b"not json".to_vec())
-            .header(MessageHeaders::CONTENT_TYPE, "application/json")
-            .build();
-        let error = build_mcp_result_from_message(msg, &tool, &None, &[]).unwrap_err();
-        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
-        assert!(
-            error.message.contains("reply body is not valid JSON"),
-            "unexpected error message: {}",
-            error.message
-        );
-    }
-
-    #[test]
-    fn build_result_propagates_result_meta_identity() {
-        let tool = tool_with_output_schema(None);
-        // Reply Message carries `x-ratelimit-remaining` as a header;
-        // propagate-result-meta lifts it onto the CallToolResult `_meta` under
-        // the same name.
-        let msg = MessageBuilder::new(b"{}".to_vec())
-            .header(MessageHeaders::CONTENT_TYPE, "application/json")
-            .header("x-ratelimit-remaining", "42")
-            .build();
-        let propagate = vec![PropagatedHeader::parse("x-ratelimit-remaining").unwrap()];
-        let r = build_mcp_result_from_message(msg, &tool, &None, &propagate).unwrap();
-        let meta = r.meta.expect("expected result.meta to be set");
-        assert_eq!(
-            meta.0.get("x-ratelimit-remaining"),
-            Some(&serde_json::Value::String("42".to_string()))
-        );
-    }
-
-    #[test]
-    fn build_result_propagates_result_meta_with_rename() {
-        let tool = tool_with_output_schema(None);
-        let msg = MessageBuilder::new(b"{}".to_vec())
-            .header(MessageHeaders::CONTENT_TYPE, "application/json")
-            .header("x-ratelimit-remaining", "42")
-            .build();
-        let propagate = vec![
-            PropagatedHeader::parse(
-                "x-ratelimit-remaining as com.example.tools/ratelimit-remaining",
-            )
-            .unwrap(),
-        ];
-        let r = build_mcp_result_from_message(msg, &tool, &None, &propagate).unwrap();
-        let meta = r.meta.expect("expected result.meta to be set");
-        assert_eq!(
-            meta.0.get("com.example.tools/ratelimit-remaining"),
-            Some(&serde_json::Value::String("42".to_string()))
-        );
-        assert!(meta.0.get("x-ratelimit-remaining").is_none());
-    }
-
-    #[test]
-    fn build_result_propagate_result_meta_skips_missing_headers() {
-        let tool = tool_with_output_schema(None);
-        let msg = MessageBuilder::new(b"{}".to_vec())
-            .header(MessageHeaders::CONTENT_TYPE, "application/json")
-            .build();
-        // Declared but no matching header on the reply Message; no _meta
-        // entry should be emitted (and result.meta should stay None).
-        let propagate = vec![PropagatedHeader::parse("x-not-present").unwrap()];
-        let r = build_mcp_result_from_message(msg, &tool, &None, &propagate).unwrap();
-        assert!(r.meta.is_none());
-    }
-
-    #[test]
-    fn propagate_result_meta_attaches_to_a_server_reported_error() {
-        // Even when the result is an error, propagate-result-meta entries
-        // should still be emitted on the result's _meta.
-        let headers = HashMap::from([("x-trace".to_string(), "abc".to_string())]);
-        let propagate = vec![PropagatedHeader::parse("x-trace").unwrap()];
-        let r = tool_execution_error("the tool failed".to_string(), &headers, &propagate);
-        assert!(r.is_error.unwrap_or(false));
-        let meta = r
-            .meta
-            .expect("expected result.meta to be set even on error");
-        assert_eq!(
-            meta.0.get("x-trace"),
-            Some(&serde_json::Value::String("abc".to_string()))
-        );
-    }
-
-    #[test]
-    fn error_text_is_a_string_err_value_itself() {
-        let error = ComponentError {
-            value: Some(Val::Json(serde_json::json!("out of stock"))),
-        };
-        assert_eq!(error_text(&error), "out of stock");
-    }
-
-    #[test]
-    fn error_text_is_a_structured_err_value_as_json() {
-        let error = ComponentError {
-            value: Some(Val::Json(serde_json::json!({ "code": 7 }))),
-        };
-        assert_eq!(error_text(&error), "{\"code\":7}");
-    }
-
-    #[test]
-    fn error_text_without_an_err_value_describes_the_error() {
-        let error = ComponentError { value: None };
-        assert_eq!(error_text(&error), "Component returned error");
     }
 
     #[test]
     fn non_conformant_structured_content_is_a_server_error() {
         // The server must not return structured content that does not
         // conform to the tool's output schema.
-        let schema = serde_json::json!({
+        let schema = json!({
             "type": "object",
             "properties": { "name": { "type": "string" } },
             "required": ["name"]
         });
         let validator = Some(jsonschema::validator_for(&schema).unwrap());
-        let returned = CallToolResult::structured(serde_json::json!({ "wrong": "field" }));
+        let returned = CallToolResult::structured(json!({ "wrong": "field" }));
         let error = validate_structured_content(returned, &validator, &[]).unwrap_err();
         assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
         assert!(
@@ -1297,9 +860,7 @@ mod tests {
         // A tool component reporting failure through `is-error` still gets
         // the propagate-result-meta entries from the `meta` it returned.
         let mut returned = CallToolResult::error(vec![ContentBlock::text("the tool failed")]);
-        returned.meta = Some(meta(
-            serde_json::json!({ "x-trace": "abc", "x-other": "1" }),
-        ));
+        returned.meta = Some(meta(json!({ "x-trace": "abc", "x-other": "1" })));
         let propagate = vec![PropagatedHeader::parse("x-trace").unwrap()];
         let r = validate_structured_content(returned, &None, &propagate).unwrap();
         assert!(r.is_error.unwrap_or(false));
@@ -1308,145 +869,54 @@ mod tests {
             .expect("expected result.meta to be set even on error");
         assert_eq!(
             meta.0.get("x-trace"),
-            Some(&serde_json::Value::String("abc".to_string()))
+            Some(&Value::String("abc".to_string()))
         );
         assert!(meta.0.get("x-other").is_none());
     }
 
-    fn create_wasm(wat_content: &str) -> tempfile::NamedTempFile {
-        let bytes = wat::parse_str(wat_content).unwrap();
-        let mut f = Builder::new().suffix(".wasm").tempfile().unwrap();
-        f.write_all(&bytes).unwrap();
-        f
+    #[test]
+    fn sessions_before_2026_07_28_are_legacy() {
+        assert!(is_legacy(Some(ProtocolVersion::V_2025_11_25)));
+        assert!(is_legacy(Some(ProtocolVersion::V_2025_06_18)));
+        assert!(is_legacy(None));
+        assert!(!is_legacy(Some(ProtocolVersion::V_2026_07_28)));
     }
 
-    fn add_two_wat() -> &'static str {
-        r#"
-        (component
-            (core module $m
-                (func $add_two (param i32) (result i32)
-                    local.get 0
-                    i32.const 2
-                    i32.add
-                )
-                (export "add-two" (func $add_two))
-            )
-            (core instance $i (instantiate $m))
-            (func $f (param "x" s32) (result s32) (canon lift (core func $i "add-two")))
-            (export "add-two" (func $f))
-        )
-        "#
-    }
-
-    // `check(x: s32) -> result<s32, string>`: `x` when it is not negative,
-    // otherwise the `err` "x must not be negative". The result is written at
-    // offset 0: the discriminant byte, then the payload at offset 4 (an s32,
-    // or a string's pointer and length).
-    fn check_wat() -> &'static str {
-        r#"
-        (component
-            (core module $m
-                (memory (export "memory") 1)
-                (data (i32.const 64) "x must not be negative")
-                (func $check (param i32) (result i32)
-                    (if (i32.lt_s (local.get 0) (i32.const 0))
-                        (then
-                            (i32.store8 (i32.const 0) (i32.const 1))
-                            (i32.store (i32.const 4) (i32.const 64))
-                            (i32.store (i32.const 8) (i32.const 22)))
-                        (else
-                            (i32.store8 (i32.const 0) (i32.const 0))
-                            (i32.store (i32.const 4) (local.get 0))))
-                    (i32.const 0)
-                )
-                (export "check" (func $check))
-            )
-            (core instance $i (instantiate $m))
-            (alias core export $i "memory" (core memory $mem))
-            (func $f (param "x" s32) (result (result s32 (error string)))
-                (canon lift (core func $i "check") (memory $mem)))
-            (export "check" (func $f))
-        )
-        "#
-    }
-
-    // `fail(x: s32) -> s32`, which traps.
-    fn trap_wat() -> &'static str {
-        r#"
-        (component
-            (core module $m
-                (func $fail (param i32) (result i32)
-                    unreachable
-                )
-                (export "fail" (func $fail))
-            )
-            (core instance $i (instantiate $m))
-            (func $f (param "x" s32) (result s32) (canon lift (core func $i "fail")))
-            (export "fail" (func $f))
-        )
-        "#
-    }
-
-    // Build an McpServer from a Runtime by auto-discovering all components.
-    fn build_test_server(runtime: &Runtime) -> McpServer {
-        build_test_server_with(
-            runtime,
-            composable_runtime::MappingConfig::default(),
-            Vec::new(),
-            Vec::new(),
-        )
-    }
-
-    // Build an McpServer from a Runtime by auto-discovering all components,
-    // giving every tool the same mapping and `_meta` propagation.
-    fn build_test_server_with(
-        runtime: &Runtime,
-        mapping: composable_runtime::MappingConfig,
-        propagate_request_meta: Vec<PropagatedHeader>,
-        propagate_result_meta: Vec<PropagatedHeader>,
-    ) -> McpServer {
-        let component_host = runtime.host();
-        let mut tools = HashMap::new();
-
-        for component in runtime.list_components(None) {
-            for function in component.functions.values() {
-                let tool_name = format!("{}.{}", component.metadata.name, function.key());
-                let tool = McpMapper::function_to_tool(function, &tool_name, None);
-                let schema = serde_json::Value::Object((*tool.input_schema).clone());
-                let input_validator = jsonschema::validator_for(&schema).unwrap();
-                let mapper = composable_runtime::MessageMapper::from_component(
-                    component,
-                    Some(function.key()),
-                    mapping.clone(),
-                )
-                .unwrap();
-                let target = ResolvedToolTarget::Component {
-                    component_name: component.metadata.name.clone(),
-                    mapper: Arc::new(mapper),
-                };
-                tools.insert(
-                    tool_name,
-                    ResolvedTool {
-                        tool,
-                        input_validator,
-                        output_validator: None,
-                        target,
-                        propagate_request_meta: propagate_request_meta.clone(),
-                        propagate_result_meta: propagate_result_meta.clone(),
-                    },
-                );
-            }
+    fn tool_with_output_schema(output_schema: Option<Value>) -> Tool {
+        let input_schema = json!({ "type": "object" }).as_object().unwrap().clone();
+        let mut tool = Tool::new_with_raw("test".to_string(), Some("test".into()), input_schema)
+            .with_title("test".to_string());
+        if let Some(schema) = output_schema.and_then(|s| s.as_object().cloned()) {
+            tool = tool.with_raw_output_schema(schema.into());
         }
+        tool
+    }
 
-        let dummy_addr = "127.0.0.1:0".parse().unwrap();
-        McpServer::new(
-            tools,
-            component_host,
-            None,
-            dummy_addr,
-            OriginPolicy::AllowAll,
-            None,
-        )
+    #[test]
+    fn a_legacy_tool_keeps_only_an_object_output_schema() {
+        let object = json!({ "type": "object", "properties": {} });
+        let number = json!({ "type": "number" });
+        let kept = legacy_tool(tool_with_output_schema(Some(object.clone())));
+        assert_eq!(
+            Value::Object((*kept.output_schema.unwrap()).clone()),
+            object
+        );
+        assert!(
+            legacy_tool(tool_with_output_schema(Some(number)))
+                .output_schema
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_legacy_result_keeps_only_object_structured_content() {
+        let object = legacy_result(CallToolResult::structured(json!({ "n": 7 })));
+        assert_eq!(object.structured_content, Some(json!({ "n": 7 })));
+
+        // Without structured content, the value is still in the text content.
+        let number = legacy_result(CallToolResult::structured(json!(7)));
+        assert!(number.structured_content.is_none());
+        assert_eq!(number.content[0].as_text().unwrap().text, "7");
     }
 
     // A test client, requesting `protocol_version` in `initialize` when set.
@@ -1496,8 +966,6 @@ mod tests {
         .await
     }
 
-    // A test client opening its session with `lifecycle`: `Initialize` for a
-    // legacy session, `Discover` for a modern one.
     async fn setup_test_client_as(
         server_handler: McpServer,
         client_handler: TestClientHandler,
@@ -1513,8 +981,6 @@ mod tests {
         .unwrap()
     }
 
-    // How a test client connects, either an in-process stream, or the server's
-    // HTTP router on a local port.
     #[derive(Debug, Clone, Copy)]
     enum TestTransport {
         InProcess,
@@ -1523,8 +989,6 @@ mod tests {
 
     const TEST_TRANSPORTS: [TestTransport; 2] = [TestTransport::InProcess, TestTransport::Http];
 
-    // A test client opening its session with `lifecycle` through `transport`,
-    // or the error that kept the session from opening.
     async fn try_setup_test_client(
         server_handler: McpServer,
         client_handler: TestClientHandler,
@@ -1581,64 +1045,125 @@ mod tests {
         }
     }
 
-    async fn build_runtime(wasm_path: &std::path::Path) -> Runtime {
-        Runtime::builder()
-            .from_path(wasm_path.to_path_buf())
-            .build()
-            .await
-            .unwrap()
+    fn request_with_meta(
+        name: std::borrow::Cow<'static, str>,
+        arguments: JsonObject,
+        meta_value: Value,
+    ) -> CallToolRequestParams {
+        let mut request = CallToolRequestParams::new(name).with_arguments(arguments);
+        request.meta = Some(rmcp::model::RequestMetaObject(meta(meta_value)));
+        request
     }
 
     #[tokio::test]
     async fn test_tool_invocation() {
-        let wasm = create_wasm(add_two_wat());
-        let runtime = build_runtime(wasm.path()).await;
-        let client = setup_test_client(build_test_server(&runtime)).await;
+        let server = build_test_server(add_two_host(None)).await;
+        let client = setup_test_client(server).await;
 
         let tools_result = client.list_tools(None).await.unwrap();
         assert_eq!(tools_result.tools.len(), 1);
-
         let tool = &tools_result.tools[0];
-        assert!(
-            tool.name.ends_with(".add-two"),
-            "Tool name should end with .add-two, got: {}",
-            tool.name
-        );
+        assert_eq!(tool.name, "add-two");
 
         let input_schema = &tool.input_schema;
         assert_eq!(input_schema.get("type").unwrap(), "object");
-
         let properties = input_schema.get("properties").unwrap().as_object().unwrap();
         assert!(properties.contains_key("x"));
-
         let required = input_schema.get("required").unwrap().as_array().unwrap();
-        assert_eq!(required.len(), 1);
-        assert_eq!(required[0], "x");
+        assert_eq!(required, &[json!("x")]);
 
-        let request = CallToolRequestParams::new(tool.name.clone()).with_arguments(args!({"x": 5}));
+        let request = CallToolRequestParams::new("add-two").with_arguments(args!({"x": 5}));
         let result = client.call_tool(request).await.unwrap();
         assert!(!result.is_error.unwrap_or(false));
+        assert_eq!(result.content[0].as_text().unwrap().text, "7");
+    }
 
-        let result_value: i32 = result.content[0]
-            .as_text()
+    #[tokio::test]
+    async fn test_toolset_invocation_and_deterministic_order() {
+        let obj = r#"{"type":"object"}"#;
+        let host = Arc::new(
+            MockHost::default()
+                .add_component("zeta", &[TOOL_IFACE], &[])
+                .add_component("alpha", &[TOOL_IFACE], &[])
+                .add_component("calc", &[TOOLSET_IFACE], &[])
+                .returns("zeta", TOOL_METADATA, tool_metadata("zeta", obj, None))
+                .returns("alpha", TOOL_METADATA, tool_metadata("alpha", obj, None))
+                .returns(
+                    "calc",
+                    TOOLSET_LIST,
+                    json!([
+                        tool_metadata("add", obj, None),
+                        tool_metadata("multiply", obj, None),
+                    ]),
+                )
+                .on("calc", TOOLSET_CALL, |args| {
+                    let name = args[0]["name"].as_str().unwrap();
+                    Ok(text_result(
+                        &format!("called {name}"),
+                        None,
+                        false,
+                        json!([]),
+                    ))
+                }),
+        );
+        let server = build_test_server(host.clone()).await;
+        let client = setup_test_client(server).await;
+
+        let names: Vec<String> = client
+            .list_tools(None)
+            .await
             .unwrap()
-            .text
-            .trim()
-            .parse()
+            .tools
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        assert_eq!(names, ["alpha", "zeta", "calc_add", "calc_multiply"]);
+
+        let result = client
+            .call_tool(CallToolRequestParams::new("calc_multiply").with_arguments(args!({})))
+            .await
             .unwrap();
-        assert_eq!(result_value, 7);
+        assert!(!result.is_error.unwrap_or(false));
+        assert_eq!(result.content[0].as_text().unwrap().text, "called multiply");
+    }
+
+    #[tokio::test]
+    async fn test_tool_selector_narrows_exposed_tools() {
+        let obj = r#"{"type":"object"}"#;
+        let host = Arc::new(
+            MockHost::default()
+                .add_component("public", &[TOOL_IFACE], &[("mcp", "true")])
+                .add_component("internal", &[TOOL_IFACE], &[("mcp", "false")])
+                .add_component("bundle", &[TOOLSET_IFACE], &[("mcp", "true")])
+                .returns("public", TOOL_METADATA, tool_metadata("public", obj, None))
+                .returns(
+                    "bundle",
+                    TOOLSET_LIST,
+                    json!([tool_metadata("ping", obj, None)]),
+                ),
+        );
+        let server =
+            build_test_server_with(host, server_config(Some("labels.mcp=true"), vec![], vec![]))
+                .await;
+        let client = setup_test_client(server).await;
+
+        let names: Vec<String> = client
+            .list_tools(None)
+            .await
+            .unwrap()
+            .tools
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        assert_eq!(names, ["public", "bundle_ping"]);
     }
 
     #[tokio::test]
     async fn test_missing_required_parameter() {
-        let wasm = create_wasm(add_two_wat());
-        let runtime = build_runtime(wasm.path()).await;
-        let client = setup_test_client(build_test_server(&runtime)).await;
+        let server = build_test_server(add_two_host(None)).await;
+        let client = setup_test_client(server).await;
 
-        let tools_result = client.list_tools(None).await.unwrap();
-        let tool = &tools_result.tools[0];
-
-        let request = CallToolRequestParams::new(tool.name.clone()).with_arguments(args!({}));
+        let request = CallToolRequestParams::new("add-two").with_arguments(args!({}));
         let result = client.call_tool(request).await.unwrap();
         assert!(result.is_error.unwrap_or(false));
 
@@ -1651,9 +1176,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_tool_not_found() {
-        let wasm = create_wasm(add_two_wat());
-        let runtime = build_runtime(wasm.path()).await;
-        let client = setup_test_client(build_test_server(&runtime)).await;
+        let server = build_test_server(add_two_host(None)).await;
+        let client = setup_test_client(server).await;
 
         // An unknown tool is a protocol error, not a tool execution error.
         let request = CallToolRequestParams::new("nonexistent-tool");
@@ -1665,49 +1189,66 @@ mod tests {
         assert_eq!(error.message, "Unknown tool: nonexistent-tool");
     }
 
-    // A request carrying `_meta` keys, for tests that propagate them.
-    fn request_with_meta(
-        name: std::borrow::Cow<'static, str>,
-        arguments: JsonObject,
-        meta_value: serde_json::Value,
-    ) -> CallToolRequestParams {
-        let mut request = CallToolRequestParams::new(name).with_arguments(arguments);
-        request.meta = Some(rmcp::model::RequestMetaObject(meta(meta_value)));
-        request
-    }
-
     #[tokio::test]
-    async fn test_function_err_is_a_tool_execution_error() {
-        // A function's WIT `err` produces an `isError` result with the
-        // propagate-result-meta entries a reply would carry.
-        let wasm = create_wasm(check_wat());
-        let runtime = build_runtime(wasm.path()).await;
-        let baggage = vec![PropagatedHeader::parse("baggage").unwrap()];
-        let server = build_test_server_with(
-            &runtime,
-            composable_runtime::MappingConfig::default(),
-            baggage.clone(),
-            baggage,
+    async fn test_is_error_and_meta_propagation() {
+        let input = r#"{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}"#;
+        let host = Arc::new(
+            MockHost::default()
+                .add_component("check", &[TOOL_IFACE], &[])
+                .returns("check", TOOL_METADATA, tool_metadata("check", input, None))
+                .on("check", TOOL_CALL, |args| {
+                    let parsed: Value = serde_json::from_str(args[0].as_str().unwrap())?;
+                    let x = parsed["x"].as_i64().unwrap();
+                    let passed_meta = args[1].as_array().unwrap();
+                    let tenant = passed_meta
+                        .iter()
+                        .find(|pair| pair[0] == "tenant")
+                        .and_then(|pair| pair[1].as_str())
+                        .unwrap_or("");
+                    if x < 0 {
+                        Ok(text_result(
+                            "x must not be negative",
+                            None,
+                            true,
+                            json!([["x-tenant", tenant], ["x-internal", "hidden"]]),
+                        ))
+                    } else {
+                        Ok(text_result(
+                            &x.to_string(),
+                            None,
+                            false,
+                            json!([["x-tenant", tenant], ["x-internal", "hidden"]]),
+                        ))
+                    }
+                }),
         );
+        let config = server_config(
+            None,
+            vec![PropagatedHeader::parse("com.example/tenant as tenant").unwrap()],
+            vec![PropagatedHeader::parse("x-tenant as com.example/tenant").unwrap()],
+        );
+        let server = build_test_server_with(host, config).await;
         let client = setup_test_client(server).await;
-        let tool = client.list_tools(None).await.unwrap().tools[0].name.clone();
 
         let ok = client
             .call_tool(request_with_meta(
-                tool.clone(),
+                "check".into(),
                 args!({ "x": 3 }),
-                serde_json::json!({ "baggage": "k=v" }),
+                json!({ "com.example/tenant": "acme", "com.example/ignored": "nope" }),
             ))
             .await
             .unwrap();
         assert!(!ok.is_error.unwrap_or(false));
         assert_eq!(ok.content[0].as_text().unwrap().text, "3");
+        let ok_meta = ok.meta.expect("expected result.meta");
+        assert_eq!(ok_meta.0.get("com.example/tenant"), Some(&json!("acme")));
+        assert!(ok_meta.0.get("x-internal").is_none());
 
         let err = client
             .call_tool(request_with_meta(
-                tool,
+                "check".into(),
                 args!({ "x": -1 }),
-                serde_json::json!({ "baggage": "k=v" }),
+                json!({ "com.example/tenant": "acme" }),
             ))
             .await
             .unwrap();
@@ -1716,26 +1257,62 @@ mod tests {
             err.content[0].as_text().unwrap().text,
             "x must not be negative"
         );
-        let meta = err
-            .meta
-            .expect("expected result.meta on the isError result");
-        assert_eq!(
-            meta.0.get("baggage"),
-            Some(&serde_json::Value::String("k=v".to_string()))
+        let err_meta = err.meta.expect("expected result.meta on isError result");
+        assert_eq!(err_meta.0.get("com.example/tenant"), Some(&json!("acme")));
+        assert!(err_meta.0.get("x-internal").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_tool_error_passes_through_as_json_rpc_error() {
+        let obj = r#"{"type":"object"}"#;
+        let host = Arc::new(
+            MockHost::default()
+                .add_component("down", &[TOOL_IFACE], &[])
+                .returns("down", TOOL_METADATA, tool_metadata("down", obj, None))
+                .on("down", TOOL_CALL, |_| {
+                    Err(ComponentError {
+                        value: Some(Val::Json(json!({
+                            "code": -32042,
+                            "message": "upstream unavailable",
+                            "data": "{\"retry\":true}"
+                        }))),
+                    }
+                    .into())
+                }),
         );
+        let server = build_test_server(host).await;
+        let client = setup_test_client(server).await;
+
+        let error = match client
+            .call_tool(CallToolRequestParams::new("down").with_arguments(args!({})))
+            .await
+        {
+            Err(rmcp::service::ServiceError::McpError(error)) => error,
+            other => panic!("expected a JSON-RPC error, got {other:?}"),
+        };
+        assert_eq!(error.code, rmcp::model::ErrorCode(-32042));
+        assert_eq!(error.message, "upstream unavailable");
+        assert_eq!(error.data, Some(json!({ "retry": true })));
     }
 
     #[tokio::test]
     async fn test_trap_is_a_server_error() {
-        // A trap is a fault in the component, not something the model can fix.
-        // Produces a JSON-RPC internal error.
-        let wasm = create_wasm(trap_wat());
-        let runtime = build_runtime(wasm.path()).await;
-        let client = setup_test_client(build_test_server(&runtime)).await;
-        let tool = client.list_tools(None).await.unwrap().tools[0].name.clone();
+        let obj = r#"{"type":"object"}"#;
+        let host = Arc::new(
+            MockHost::default()
+                .add_component("trap", &[TOOL_IFACE], &[])
+                .returns("trap", TOOL_METADATA, tool_metadata("trap", obj, None))
+                .on("trap", TOOL_CALL, |_| {
+                    anyhow::bail!("wasm trap: unreachable")
+                }),
+        );
+        let server = build_test_server(host).await;
+        let client = setup_test_client(server).await;
 
-        let request = CallToolRequestParams::new(tool).with_arguments(args!({ "x": 1 }));
-        let error = match client.call_tool(request).await {
+        let error = match client
+            .call_tool(CallToolRequestParams::new("trap").with_arguments(args!({})))
+            .await
+        {
             Err(rmcp::service::ServiceError::McpError(error)) => error,
             other => panic!("expected a JSON-RPC error, got {other:?}"),
         };
@@ -1743,99 +1320,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_argument_mapping_failure_is_a_tool_execution_error() {
-        // Arguments that pass the input schema can still fail mapping to the
-        // function's parameters, e.g. a param-mapping template whose `_meta`
-        // source is missing. That is a tool execution error, which the caller
-        // can correct.
-        let wasm = create_wasm(add_two_wat());
-        let runtime = build_runtime(wasm.path()).await;
-        let mapping = composable_runtime::MappingConfig {
-            param_mapping: Some([("x".to_string(), serde_json::json!("{headers.x-value}"))].into()),
-            ..Default::default()
-        };
-        let server = build_test_server_with(
-            &runtime,
-            mapping,
-            vec![PropagatedHeader::parse("x-value").unwrap()],
-            Vec::new(),
+    async fn test_invalid_tool_result_and_non_conforming_output_are_server_errors() {
+        let obj = r#"{"type":"object"}"#;
+        let out = r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#;
+        let host = Arc::new(
+            MockHost::default()
+                .add_component("broken", &[TOOL_IFACE], &[])
+                .add_component("mismatch", &[TOOL_IFACE], &[])
+                .returns("broken", TOOL_METADATA, tool_metadata("broken", obj, None))
+                .returns("broken", TOOL_CALL, json!({ "not": "a-result" }))
+                .returns(
+                    "mismatch",
+                    TOOL_METADATA,
+                    tool_metadata("mismatch", obj, Some(out)),
+                )
+                .returns(
+                    "mismatch",
+                    TOOL_CALL,
+                    text_result("{}", Some("{\"wrong\":1}"), false, json!([])),
+                ),
         );
+        let server = build_test_server(host).await;
         let client = setup_test_client(server).await;
-        let tool = client.list_tools(None).await.unwrap().tools[0].name.clone();
 
-        // With the `_meta` source present, the mapping succeeds.
-        let mapped = client
-            .call_tool(request_with_meta(
-                tool.clone(),
-                args!({ "x": 0 }),
-                serde_json::json!({ "x-value": "5" }),
-            ))
-            .await
-            .unwrap();
-        assert!(!mapped.is_error.unwrap_or(false));
-        assert_eq!(mapped.content[0].as_text().unwrap().text, "7");
-
-        let unmapped = client
-            .call_tool(CallToolRequestParams::new(tool).with_arguments(args!({ "x": 0 })))
-            .await
-            .unwrap();
-        assert!(unmapped.is_error.unwrap_or(false));
-        let text = unmapped.content[0].as_text().unwrap().text.as_str();
-        assert!(
-            text.contains("template references unknown path"),
-            "unexpected error: {text}"
-        );
-    }
-
-    #[test]
-    fn sessions_before_2026_07_28_are_legacy() {
-        assert!(is_legacy(Some(ProtocolVersion::V_2025_11_25)));
-        assert!(is_legacy(Some(ProtocolVersion::V_2025_06_18)));
-        assert!(is_legacy(None));
-        assert!(!is_legacy(Some(ProtocolVersion::V_2026_07_28)));
-    }
-
-    #[test]
-    fn a_legacy_tool_keeps_only_an_object_output_schema() {
-        let object = serde_json::json!({ "type": "object", "properties": {} });
-        let number = serde_json::json!({ "type": "number" });
-        let kept = legacy_tool(tool_with_output_schema(Some(object.clone())));
-        assert_eq!(
-            serde_json::Value::Object((*kept.output_schema.unwrap()).clone()),
-            object
-        );
-        assert!(
-            legacy_tool(tool_with_output_schema(Some(number)))
-                .output_schema
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn a_legacy_result_keeps_only_object_structured_content() {
-        let object = legacy_result(CallToolResult::structured(serde_json::json!({ "n": 7 })));
-        assert_eq!(
-            object.structured_content,
-            Some(serde_json::json!({ "n": 7 }))
-        );
-
-        // Without structured content, the value is still in the text content.
-        let number = legacy_result(CallToolResult::structured(serde_json::json!(7)));
-        assert!(number.structured_content.is_none());
-        assert_eq!(number.content[0].as_text().unwrap().text, "7");
-    }
-
-    // Give every tool `schema` as its output schema, as an explicit tool
-    // configuration does.
-    fn with_output_schema(mut server: McpServer, schema: serde_json::Value) -> McpServer {
-        for resolved in server.tools.values_mut() {
-            resolved.tool = resolved
-                .tool
-                .clone()
-                .with_raw_output_schema(Arc::new(schema.as_object().unwrap().clone()));
-            resolved.output_validator = Some(jsonschema::validator_for(&schema).unwrap());
+        for name in ["broken", "mismatch"] {
+            let error = match client
+                .call_tool(CallToolRequestParams::new(name).with_arguments(args!({})))
+                .await
+            {
+                Err(rmcp::service::ServiceError::McpError(error)) => error,
+                other => panic!("{name}: expected a JSON-RPC error, got {other:?}"),
+            };
+            assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR, "{name}");
         }
-        server
     }
 
     #[tokio::test]
@@ -1843,12 +1360,7 @@ mod tests {
         // Before 2026-07-28, an output schema and structured content must be
         // objects, so a number result is listed without its output schema and
         // returned as text only.
-        let wasm = create_wasm(add_two_wat());
-        let runtime = build_runtime(wasm.path()).await;
-        let server = with_output_schema(
-            build_test_server(&runtime),
-            serde_json::json!({ "type": "number" }),
-        );
+        let server = build_test_server(add_two_host(Some(r#"{"type":"number"}"#))).await;
         let client = setup_test_client_as(
             server,
             TestClientHandler {
@@ -1874,12 +1386,7 @@ mod tests {
     async fn test_modern_session_keeps_non_object_output() {
         // From 2026-07-28, any output schema and any structured content are
         // allowed, so the number result keeps both.
-        let wasm = create_wasm(add_two_wat());
-        let runtime = build_runtime(wasm.path()).await;
-        let server = with_output_schema(
-            build_test_server(&runtime),
-            serde_json::json!({ "type": "number" }),
-        );
+        let server = build_test_server(add_two_host(Some(r#"{"type":"number"}"#))).await;
         let client = setup_test_client_as(
             server,
             TestClientHandler::default(),
@@ -1892,8 +1399,8 @@ mod tests {
         let tool = client.list_tools(None).await.unwrap().tools[0].clone();
         assert_eq!(
             tool.output_schema
-                .map(|schema| serde_json::Value::Object((*schema).clone())),
-            Some(serde_json::json!({ "type": "number" }))
+                .map(|schema| Value::Object((*schema).clone())),
+            Some(json!({ "type": "number" }))
         );
 
         let result = client
@@ -1901,18 +1408,69 @@ mod tests {
             .await
             .unwrap();
         assert!(!result.is_error.unwrap_or(false));
-        assert_eq!(result.structured_content, Some(serde_json::json!(7)));
+        assert_eq!(result.structured_content, Some(json!(7)));
+    }
+
+    #[tokio::test]
+    async fn test_trace_context_propagates_to_tool_call_meta() {
+        let obj = r#"{"type":"object"}"#;
+        let host = Arc::new(
+            MockHost::default()
+                .add_component("echo", &[TOOL_IFACE], &[])
+                .returns("echo", TOOL_METADATA, tool_metadata("echo", obj, None))
+                .returns("echo", TOOL_CALL, text_result("ok", None, false, json!([]))),
+        );
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let server = with_span_exporter(build_test_server(host.clone()).await, &exporter);
+        let client = setup_test_client(server).await;
+
+        let trace_id = "0af7651916cd43dd8448eb211c80319c";
+        let parent_span = "b7ad6b7169203331";
+        client
+            .call_tool(request_with_meta(
+                "echo".into(),
+                args!({}),
+                json!({
+                    "traceparent": format!("00-{trace_id}-{parent_span}-01"),
+                    "baggage": "env=test"
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let invocations = host.invocations.lock().unwrap();
+        let (_, _, call_args) = invocations
+            .iter()
+            .find(|(comp, func, _)| comp == "echo" && func == TOOL_CALL)
+            .expect("expected echo tool.call");
+        let passed_meta: HashMap<&str, &str> = call_args[1]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pair| (pair[0].as_str().unwrap(), pair[1].as_str().unwrap()))
+            .collect();
+        let propagated_traceparent = passed_meta
+            .get("traceparent")
+            .expect("traceparent should propagate without propagate-request-meta");
+        assert!(
+            propagated_traceparent.starts_with(&format!("00-{trace_id}-")),
+            "expected same trace ID, got {propagated_traceparent}"
+        );
+        assert_ne!(
+            *propagated_traceparent,
+            format!("00-{trace_id}-{parent_span}-01"),
+            "expected child span ID in derived traceparent"
+        );
+        assert_eq!(passed_meta.get("baggage"), Some(&"env=test"));
     }
 
     #[tokio::test]
     async fn test_initialize_agrees_to_a_supported_version() {
-        // A legacy client requesting a supported version gets that version.
-        let wasm = create_wasm(add_two_wat());
-        let runtime = build_runtime(wasm.path()).await;
+        let host = add_two_host(None);
         for transport in TEST_TRANSPORTS {
             for version in [ProtocolVersion::V_2025_06_18, ProtocolVersion::V_2025_11_25] {
                 let client = try_setup_test_client(
-                    build_test_server(&runtime),
+                    build_test_server(host.clone()).await,
                     TestClientHandler {
                         protocol_version: Some(version.clone()),
                     },
@@ -1934,12 +1492,11 @@ mod tests {
     async fn test_initialize_falls_back_from_an_unsupported_version() {
         // A legacy client requesting an unsupported version is offered the
         // newest supported version that has `initialize`.
-        let wasm = create_wasm(add_two_wat());
-        let runtime = build_runtime(wasm.path()).await;
+        let host = add_two_host(None);
         for transport in TEST_TRANSPORTS {
             for version in [ProtocolVersion::V_2024_11_05, ProtocolVersion::V_2025_03_26] {
                 let client = try_setup_test_client(
-                    build_test_server(&runtime),
+                    build_test_server(host.clone()).await,
                     TestClientHandler {
                         protocol_version: Some(version.clone()),
                     },
@@ -1959,11 +1516,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_discover_lists_the_supported_versions() {
-        let wasm = create_wasm(add_two_wat());
-        let runtime = build_runtime(wasm.path()).await;
+        let host = add_two_host(None);
         for transport in TEST_TRANSPORTS {
             let client = try_setup_test_client(
-                build_test_server(&runtime),
+                build_test_server(host.clone()).await,
                 TestClientHandler::default(),
                 rmcp::ClientLifecycleMode::Discover {
                     preferred_versions: vec![ProtocolVersion::V_2026_07_28],
@@ -1992,11 +1548,10 @@ mod tests {
         // A request naming an unsupported version in its `_meta` is rejected
         // with the supported versions, so a client preferring only that
         // version finds none in common.
-        let wasm = create_wasm(add_two_wat());
-        let runtime = build_runtime(wasm.path()).await;
+        let host = add_two_host(None);
         for transport in TEST_TRANSPORTS {
             let Err(error) = try_setup_test_client(
-                build_test_server(&runtime),
+                build_test_server(host.clone()).await,
                 TestClientHandler::default(),
                 rmcp::ClientLifecycleMode::Discover {
                     preferred_versions: vec![ProtocolVersion::V_2025_03_26],
@@ -2034,9 +1589,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_spans_carry_the_request_protocol_version() {
-        // Each request's span records the current protocol version.
-        let wasm = create_wasm(add_two_wat());
-        let runtime = build_runtime(wasm.path()).await;
+        let host = add_two_host(None);
         for transport in TEST_TRANSPORTS {
             for version in [ProtocolVersion::V_2025_11_25, ProtocolVersion::V_2026_07_28] {
                 let (client_handler, lifecycle) = if version.has_initialize() {
@@ -2056,7 +1609,7 @@ mod tests {
                 };
                 let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
                 let client = try_setup_test_client(
-                    with_span_exporter(build_test_server(&runtime), &exporter),
+                    with_span_exporter(build_test_server(host.clone()).await, &exporter),
                     client_handler,
                     lifecycle,
                     transport,

@@ -2,22 +2,22 @@
 type = "mcp"
 port = 3001
 
-[server.mcp.tool.add]
-component = "calculator"
+[tool.add]
+target = "calculator"
 function = "add"
 description = "Add a plus b"
 
-[server.mcp.tool.subtract]
-component = "calculator"
+[tool.subtract]
+target = "calculator"
 function = "subtract"
 description = "Subtract b from a"
 
-[server.mcp.tool.multiply]
-component = "calculator"
+[tool.multiply]
+target = "calculator"
 function = "multiply"
 description = "Multiply a times b"
 
-[server.mcp.tool.divide]
-component = "calculator"
+[tool.divide]
+target = "calculator"
 function = "divide"
 description = "Divide a by b"

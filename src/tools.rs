@@ -2,6 +2,7 @@
 //! export them, the functions to invoke, the values passed, and a toolset
 //! that aggregates those components on the host side.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
@@ -55,7 +56,7 @@ pub fn meta_entries(entries: impl IntoIterator<Item = (String, String)>) -> Valu
 
 /// A toolset that implements `list` and `call` operations for components that
 /// export `composable:tools/tool` or `composable:tools/toolset`, excluding any
-/// that are already configured as imports of a toolset component.
+/// that are already imported by a selected toolset component.
 ///
 /// A tool is named by its component name. A toolset's tools are named by its
 /// component name joined with each tool's own name with a `_` separator
@@ -74,10 +75,17 @@ pub struct HostToolset {
 impl HostToolset {
     /// The candidates in `host`, limited to those `selector` matches if given.
     pub fn new(host: Arc<dyn ComponentHost>, selector: Option<&Selector>) -> Self {
+        let matched = host.list_components(selector);
+        let selected_toolsets: HashSet<&str> = matched
+            .iter()
+            .filter(|c| exports_toolset(c))
+            .map(|c| c.metadata.name.as_str())
+            .collect();
+
         let mut tools = Vec::new();
         let mut toolsets = Vec::new();
-        for component in host.list_components(selector) {
-            if is_member(host.as_ref(), component) {
+        for component in matched {
+            if is_member(component, &selected_toolsets) {
                 continue;
             }
             if exports_tool(component) {
@@ -134,39 +142,52 @@ impl HostToolset {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("call-tool-request requires a string \"name\""))?
             .to_string();
-        match name.split_once(SEPARATOR) {
-            Some((component, tool)) if self.toolsets.iter().any(|t| t == component) => {
-                request.insert("name".to_string(), Value::String(tool.to_string()));
-                self.invoke(
-                    component,
-                    TOOLSET_CALL,
-                    vec![Val::Json(Value::Object(request))],
-                )
-                .await
-            }
-            None if self.tools.contains(&name) => {
-                let arguments = request
-                    .remove("arguments")
-                    .ok_or_else(|| anyhow!("call-tool-request requires \"arguments\""))?;
-                let meta = request
-                    .remove("meta")
-                    .ok_or_else(|| anyhow!("call-tool-request requires \"meta\""))?;
-                self.invoke(
+        if self.tools.contains(&name) {
+            let arguments = request
+                .remove("arguments")
+                .ok_or_else(|| anyhow!("call-tool-request requires \"arguments\""))?;
+            let meta = request
+                .remove("meta")
+                .ok_or_else(|| anyhow!("call-tool-request requires \"meta\""))?;
+            return self
+                .invoke(
                     &name,
                     TOOL_CALL,
                     vec![Val::Json(arguments), Val::Json(meta)],
                 )
-                .await
-            }
-            _ => Err(ComponentError {
-                value: Some(Val::Json(serde_json::json!({
-                    "code": UNKNOWN_TOOL,
-                    "message": format!("Unknown tool: {name}"),
-                    "data": null,
-                }))),
-            }
-            .into()),
+                .await;
         }
+        if let Some((component, tool)) = self.match_toolset(&name) {
+            let component = component.to_string();
+            request.insert("name".to_string(), Value::String(tool.to_string()));
+            return self
+                .invoke(
+                    &component,
+                    TOOLSET_CALL,
+                    vec![Val::Json(Value::Object(request))],
+                )
+                .await;
+        }
+        Err(ComponentError {
+            value: Some(Val::Json(serde_json::json!({
+                "code": UNKNOWN_TOOL,
+                "message": format!("Unknown tool: {name}"),
+                "data": null,
+            }))),
+        }
+        .into())
+    }
+
+    fn match_toolset<'a>(&self, name: &'a str) -> Option<(&str, &'a str)> {
+        self.toolsets
+            .iter()
+            .filter_map(|toolset| {
+                name.strip_prefix(toolset.as_str())
+                    .and_then(|rest| rest.strip_prefix(SEPARATOR))
+                    .filter(|tool| !tool.is_empty())
+                    .map(|tool| (toolset.as_str(), tool))
+            })
+            .max_by_key(|(toolset, _)| toolset.len())
     }
 
     async fn invoke(&self, component: &str, function: &str, args: Vec<Val>) -> Result<Value> {
@@ -186,14 +207,14 @@ fn exports(component: &Component, prefix: &str) -> bool {
     })
 }
 
-// Whether a toolset imports the component.
-fn is_member(host: &dyn ComponentHost, component: &Component) -> bool {
+// Whether a selected toolset imports the component.
+fn is_member(component: &Component, selected_toolsets: &HashSet<&str>) -> bool {
     component
         .metadata
         .dependents
         .iter()
         .flatten()
-        .any(|dependent| host.get_component(dependent).is_some_and(exports_toolset))
+        .any(|dependent| selected_toolsets.contains(dependent.as_str()))
 }
 
 fn set_name(metadata: &mut Value, name: String) -> Result<()> {
@@ -436,6 +457,28 @@ mod tests {
         assert_eq!(toolset.tools, ["adder"]);
     }
 
+    #[test]
+    fn a_member_of_an_unselected_toolset_is_still_a_candidate() {
+        let host = TestHost::default()
+            .component("greeter", &[TOOL], &["bundle"])
+            .component("bundle", &[TOOLSET], &[]);
+        let selector = Selector::parse("name=greeter").unwrap();
+        let toolset = HostToolset::new(Arc::new(host), Some(&selector));
+        assert_eq!(toolset.tools, ["greeter"]);
+        assert!(toolset.toolsets.is_empty());
+    }
+
+    #[test]
+    fn a_member_of_a_selected_toolset_is_excluded() {
+        let host = TestHost::default()
+            .component("greeter", &[TOOL], &["bundle"])
+            .component("bundle", &[TOOLSET], &[]);
+        let selector = Selector::parse("name in (greeter, bundle)").unwrap();
+        let toolset = HostToolset::new(Arc::new(host), Some(&selector));
+        assert!(toolset.tools.is_empty());
+        assert_eq!(toolset.toolsets, ["bundle"]);
+    }
+
     #[tokio::test]
     async fn list_names_a_tool_by_its_component_and_prefixes_a_toolsets_tools() {
         let toolset = toolset(
@@ -533,12 +576,46 @@ mod tests {
                 .component("greeter", &[TOOL], &[])
                 .component("calculator", &[TOOLSET], &[]),
         );
-        for name in ["missing", "missing_add", "greeter_greet", "calculator"] {
+        for name in [
+            "missing",
+            "missing_add",
+            "greeter_greet",
+            "calculator",
+            "calculator_",
+        ] {
             let error = toolset.call(request(name)).await.unwrap_err();
             assert_eq!(
                 component_error(error),
                 json!({ "code": -32602, "message": format!("Unknown tool: {name}"), "data": null }),
             );
         }
+    }
+
+    #[tokio::test]
+    async fn names_containing_underscores_route_to_the_right_tool_or_toolset() {
+        let host = Arc::new(
+            TestHost::default()
+                .component("my_tool", &[TOOL], &[])
+                .component("my", &[TOOLSET], &[])
+                .component("my_tools", &[TOOLSET], &[])
+                .returns("my_tool", TOOL_CALL, result("from-tool"))
+                .returns("my_tools", TOOLSET_CALL, result("from-toolset")),
+        );
+        let toolset = HostToolset::new(host.clone(), None);
+
+        assert_eq!(
+            toolset.call(request("my_tool")).await.unwrap(),
+            result("from-tool")
+        );
+        assert_eq!(
+            toolset.call(request("my_tools_add")).await.unwrap(),
+            result("from-toolset")
+        );
+        let invocations = host.invocations.lock().unwrap();
+        assert_eq!(invocations[0].0, "my_tool");
+        assert_eq!(invocations[0].1, TOOL_CALL);
+        assert_eq!(invocations[1].0, "my_tools");
+        assert_eq!(invocations[1].1, TOOLSET_CALL);
+        assert_eq!(invocations[1].2, vec![request("add")]);
     }
 }

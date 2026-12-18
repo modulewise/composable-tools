@@ -60,7 +60,7 @@ impl ConfigHandler for ToolConfigHandler {
     }
 
     fn claimed_properties(&self) -> HashMap<&str, &[&str]> {
-        const TOOL: [&str; 12] = [
+        const TOOL: [&str; 13] = [
             "target",
             "function",
             "world",
@@ -73,8 +73,9 @@ impl ConfigHandler for ToolConfigHandler {
             "spec-version",
             "request-meta",
             "response-meta",
+            "labels",
         ];
-        const HTTP_TOOL: [&str; 18] = [
+        const HTTP_TOOL: [&str; 19] = [
             "base-url",
             "template",
             "result",
@@ -93,8 +94,9 @@ impl ConfigHandler for ToolConfigHandler {
             "spec-version",
             "request-meta",
             "response-meta",
+            "labels",
         ];
-        const HTTP_TOOLSET: [&str; 8] = [
+        const HTTP_TOOLSET: [&str; 9] = [
             "base-url",
             "endpoints",
             "package",
@@ -103,12 +105,13 @@ impl ConfigHandler for ToolConfigHandler {
             "names",
             "overrides",
             "headers",
+            "labels",
         ];
         HashMap::from([
             ("tool", TOOL.as_slice()),
-            ("toolset", ["tools", "toolsets"].as_slice()),
-            ("mcp-tool", ["server-url", "tool-name"].as_slice()),
-            ("mcp-toolset", ["server-url"].as_slice()),
+            ("toolset", ["tools", "toolsets", "labels"].as_slice()),
+            ("mcp-tool", ["server-url", "tool-name", "labels"].as_slice()),
+            ("mcp-toolset", ["server-url", "labels"].as_slice()),
             ("http-tool", HTTP_TOOL.as_slice()),
             ("http-toolset", HTTP_TOOLSET.as_slice()),
         ])
@@ -120,7 +123,8 @@ impl ConfigHandler for ToolConfigHandler {
             name,
             mut properties,
         } = definition;
-        let definitions = match category.as_str() {
+        let labels = properties.remove("labels");
+        let mut definitions = match category.as_str() {
             "tool" => tool::tool(&name, &mut properties)?,
             "toolset" => tool::toolset(&name, &mut properties)?,
             "mcp-tool" => with_shared(
@@ -145,6 +149,17 @@ impl ConfigHandler for ToolConfigHandler {
             ),
             other => bail!("ToolConfigHandler received unexpected category '{other}'"),
         };
+        if let Some(labels) = labels {
+            for def in &mut definitions {
+                if let Definition::Generic(generic) = def
+                    && generic.category == "component"
+                    && generic.name == name
+                {
+                    generic.properties.insert("labels".to_string(), labels);
+                    break;
+                }
+            }
+        }
         Ok(definitions)
     }
 }
@@ -231,5 +246,66 @@ pub(super) mod test_support {
                 other => panic!("expected a generic definition, got {other:?}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn labels_are_forwarded_to_the_primary_component() {
+        use super::ToolConfigHandler;
+        use composable_runtime::ConfigHandler;
+        use serde_json::json;
+
+        let labels = json!({ "mcp": "true", "domain": "weather" });
+        let cases = [
+            (
+                "tool",
+                "greet",
+                json!({ "target": "hello", "labels": labels }),
+            ),
+            (
+                "toolset",
+                "bundle",
+                json!({ "tools": ["greet"], "labels": labels }),
+            ),
+            (
+                "mcp-tool",
+                "remote-greet",
+                json!({ "server-url": "http://localhost:3001/mcp", "labels": labels }),
+            ),
+            (
+                "mcp-toolset",
+                "remote-set",
+                json!({ "server-url": "http://localhost:3001/mcp", "labels": labels }),
+            ),
+            (
+                "http-tool",
+                "forecast",
+                json!({ "template": "GET https://example.com/forecast", "labels": labels }),
+            ),
+            (
+                "http-toolset",
+                "weather",
+                json!({
+                    "base-url": "https://example.com",
+                    "endpoints": { "forecast": { "template": "GET /forecast" } },
+                    "labels": labels
+                }),
+            ),
+        ];
+
+        for (category, name, properties) in cases {
+            let mut handler = ToolConfigHandler::default();
+            assert!(
+                handler.claimed_properties()[category].contains(&"labels"),
+                "{category} should claim 'labels'"
+            );
+            let produced = handler
+                .handle_definition(definition(category, name, properties))
+                .unwrap();
+            let comps = components(&produced);
+            assert_eq!(
+                comps[name]["labels"], labels,
+                "{category}.{name} should forward labels"
+            );
+        }
     }
 }
