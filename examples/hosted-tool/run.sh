@@ -22,13 +22,13 @@ for _ in $(seq 30); do
   sleep 1
 done
 
-echo "==> Explicit, on 3001"
+echo "==> All tools (default discovery), on 3001"
 ../curl/initialize.sh http://127.0.0.1:3001/mcp >/dev/null
 ../curl/list_tools.sh | jq -c '.result.tools[] | {name, inputSchema, outputSchema}'
 ../curl/call_tool.sh greet "name=$NAME"
 
 echo
-echo "==> Discovered by selector, on 3002"
+echo "==> Filtered by tool-selector, on 3002"
 ../curl/initialize.sh http://127.0.0.1:3002/mcp >/dev/null
 ../curl/list_tools.sh | jq -c '.result.tools[] | {name, inputSchema, outputSchema}'
-../curl/call_tool.sh greeter-tool "name=$NAME"
+../curl/call_tool.sh greet "name=$NAME"

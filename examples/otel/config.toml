@@ -2,4 +2,10 @@
 type = "mcp"
 port = 3001
 otlp-endpoint = "http://localhost:4317"
-component-selector = "!dependents"
+
+[tool.add-two]
+target = "adder"
+description = "Add 2 to an integer"
+
+[component.adder]
+uri = "add-two.wasm"

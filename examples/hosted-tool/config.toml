@@ -1,32 +1,17 @@
-[server.named]
+[server.all]
 type = "mcp"
 port = 3001
-
-[server.named.tool.greet]
-component = "greeter-tool"
 
 [server.selected]
 type = "mcp"
 port = 3002
-component-selector = "labels.mcp=true"
+tool-selector = "labels.mcp=true"
 
-[component.greeter-tool]
-uri = "oci://ghcr.io/modulewise/component/tool-adapter:0.2.0"
-imports = ["greeter-function"]
+[tool.greet]
+target = "hello"
+description = "Greets someone by name"
+spec-version = "2026-07-28"
 labels.mcp = "true"
-config.description = "Greets someone by name"
-config.spec-version = "2026-07-28"
 
-[component.greeter-function]
-uri = "factory:greeter-function-factory"
-imports = ["target", "mapper"]
-
-[component.target]
+[component.hello]
 uri = "oci://ghcr.io/modulewise/demo/hello:0.2.0"
-
-[component.mapper]
-uri = "oci://ghcr.io/modulewise/component/json-mapper:0.4.0"
-
-[component.greeter-function-factory]
-uri = "oci://ghcr.io/modulewise/component/function-factory:0.6.0"
-config.wit = "${wit(target)}"

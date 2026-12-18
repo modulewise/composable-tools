@@ -492,13 +492,10 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "rmcp",
- "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "wat",
 ]
 
 [[package]]
@@ -543,7 +540,6 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "tokio",
- "tokio-util",
  "toml",
  "tracing",
  "tracing-subscriber",

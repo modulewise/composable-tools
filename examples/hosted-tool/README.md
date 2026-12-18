@@ -1,26 +1,28 @@
 # Hosted Tool Example
 
-A component exporting `composable:tools/tool` hosted over MCP. The server calls
-the component's `metadata()` and uses that information to surface an MCP Tool.
-The component here uses the same composition as the `tool-adapter` example.
+A `[tool]` component hosted over MCP. The server discovers components exporting
+`composable:tools/tool` (and `composable:tools/toolset`), calls their metadata
+functions at startup, and serves them over Streamable HTTP.
 
 ## Run
 
-Start the MCP Servers and call their tools:
+Start the MCP servers and call their tools:
 
 ```sh
 ./run.sh
 ```
 
-When that runs, two servers start. The first, on port 3001, hosts a component
-that is referenced by name within a `[server.named.tool.greet]` block. That
-component is called via the scripts in the `curl` example directory:
+When that runs, two servers start:
+
+- Port 3001 (`[server.all]`) has no `tool-selector`, so it exposes all
+  discovered tools.
+- Port 3002 (`[server.selected]`) sets `tool-selector = "labels.mcp=true"`, so
+  it exposes only tools matching that label.
+
+You can also call either server with the scripts in `../curl`:
 
 ```sh
 ../curl/initialize.sh http://127.0.0.1:3001/mcp
 ../curl/list_tools.sh
 ../curl/call_tool.sh greet name=World
 ```
-
-The second server, on port 3002, matches the component by label. That component
-is called with the same commands as above, but initializing with port 3002.
